@@ -106,12 +106,10 @@ module lx_ms2 #(
     logic [1:0] dch;                            // canal que se lee
     logic [3:0] todo;                           // canales por leer en este tick
     logic [7:0] lo_byte;
-    wire  [23:0] cur_adr = c_pos[dch][39:16];
-
-    always_comb begin
-        dma_cyc_o = (dst == D_RD0) || (dst == D_RD1);
-        dma_adr_o = (dst == D_RD1) ? cur_adr + 24'd1 : cur_adr;
-    end
+    // La direccion va en un registro (dma_adr_o): se carga al elegir el canal
+    // y se incrementa para el segundo byte. Asi el mux de c_pos[dch] y el
+    // sumador no van en serie con el arbitro de memoria de 108 MHz (tiempos).
+    always_comb dma_cyc_o = (dst == D_RD0) || (dst == D_RD1);
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -119,7 +117,7 @@ module lx_ms2 #(
             irq_ctrl <= '0; irq_stat <= '0;
             tmr_period <= '0; tmr_cnt <= '0;
             c_play <= '0; c_loop <= '0; c_16b <= '0; c_irq <= '0; c_eof <= '0;
-            dst <= D_IDLE; todo <= '0; dch <= '0;
+            dst <= D_IDLE; todo <= '0; dch <= '0; dma_adr_o <= '0;
             for (int i = 0; i < 4; i++) begin
                 c_start[i] <= '0; c_end[i] <= '0; c_lpos[i] <= '0; c_step[i] <= 24'h010000;
                 c_vol_l[i] <= 8'hFF; c_vol_r[i] <= 8'hFF; tmp[i] <= '0;
@@ -159,14 +157,15 @@ module lx_ms2 #(
             // ---- lectura de las muestras, canal a canal
             case (dst)
                 D_IDLE: begin
-                    if (todo[0])      begin dch <= 2'd0; dst <= D_RD0; end
-                    else if (todo[1]) begin dch <= 2'd1; dst <= D_RD0; end
-                    else if (todo[2]) begin dch <= 2'd2; dst <= D_RD0; end
-                    else if (todo[3]) begin dch <= 2'd3; dst <= D_RD0; end
+                    if (todo[0])      begin dch <= 2'd0; dma_adr_o <= c_pos[0][39:16]; dst <= D_RD0; end
+                    else if (todo[1]) begin dch <= 2'd1; dma_adr_o <= c_pos[1][39:16]; dst <= D_RD0; end
+                    else if (todo[2]) begin dch <= 2'd2; dma_adr_o <= c_pos[2][39:16]; dst <= D_RD0; end
+                    else if (todo[3]) begin dch <= 2'd3; dma_adr_o <= c_pos[3][39:16]; dst <= D_RD0; end
                 end
                 D_RD0: if (dma_ack_i || dma_err_i) begin
                     if (c_16b[dch]) begin
                         lo_byte <= dma_ack_i ? dma_dat_i : 8'h00;
+                        dma_adr_o <= dma_adr_o + 24'd1;
                         dst <= D_RD1;
                     end else begin
                         if (c_play[dch]) c_smp[dch] <= dma_ack_i ? {dma_dat_i, 8'h00} : 16'sd0;

@@ -407,6 +407,18 @@ module tb_lx;
         end
     final if (pcm_fd != 0) $fclose(pcm_fd);
 
+    // Salida del mezclador: extremos de la suma de 18 bits y muestras saturadas
+    int mix_min = 0, mix_max = 0, out_min = 0, out_max = 0, n_sat = 0;
+    always @(posedge clk_bus) begin
+        if (dut.sum_l < mix_min) mix_min = dut.sum_l;
+        if (dut.sum_l > mix_max) mix_max = dut.sum_l;
+        if ($signed(dut.audio_l) < out_min) out_min = $signed(dut.audio_l);
+        if ($signed(dut.audio_l) > out_max) out_max = $signed(dut.audio_l);
+        if (dut.sum_l > 32767 || dut.sum_l < -32768) n_sat++;
+    end
+    final $display("== Audio izq.: suma %0d..%0d, salida %0d..%0d, %0d ciclos saturados",
+                   mix_min, mix_max, out_min, out_max, n_sat);
+
     // Muestras de la MS2 que llegan tarde: en un tick quedan lecturas del anterior
     int ms2_late = 0, ms2_ticks = 0;
     always @(posedge clk_bus) if (dut.lx_sound2.tick && dut.lx_sound2.g_ctrl[0]) begin

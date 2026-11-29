@@ -618,13 +618,16 @@ always_ff @(posedge clk_bus) begin
         mix_r <= {2'b00, psg_a} + {2'b00, psg_b} + {2'b00, psg_c};
     end
 end
-// AY (0..765 -> 0..12240, sin signo) + MagicSound (+-16128 por lado), con margen.
+// AY (0..765 -> 0..12240, sin signo, como el DAC unipolar del AY real) +
+// MagicSound (+-16320 por lado) + cinta (+-4096) + Magic Sound 2 (+-32513 con
+// su volumen global a FF), a escala completa: se suman en 18 bits con signo
+// (peor caso +65169) y se satura a 16 bits a la salida (antes MagicSound y
+// MS2 iban a la mitad y la suma, truncada a 16 bits, podia dar la vuelta).
 // MagicSound en estereo: A y D a la izquierda, B y C a la derecha (Amiga). En
-// mono, los cuatro canales a los dos lados (antes solo iban A+D a la izquierda
-// y B+C a la derecha tambien en mono: con un solo altavoz faltaban canales).
+// mono, los cuatro canales a los dos lados, con la media (L+R)/2.
 wire signed [16:0] ms_mono = (17'(ms_out_l) + 17'(ms_out_r)) >>> 1;
-wire signed [15:0] ms_l = audio_stereo ? (ms_out_l >>> 1) : 16'(ms_mono >>> 1);
-wire signed [15:0] ms_r = audio_stereo ? (ms_out_r >>> 1) : 16'(ms_mono >>> 1);
+wire signed [15:0] ms_l = audio_stereo ? ms_out_l : 16'(ms_mono);
+wire signed [15:0] ms_r = audio_stereo ? ms_out_r : 16'(ms_mono);
 // Cinta (OSD Tape sound: se oye mientras se reproduce) y tono de prueba de
 // 1 kHz (OSD Test tone, como en NewBrain): separa "no sale sonido" de "no entra
 // la cinta". 54 MHz / 54000 = 1 kHz; medio periodo, 27000 ciclos.
@@ -638,8 +641,17 @@ localparam logic signed [15:0] TAPE_LEVEL = 16'sd4096;
 wire signed [15:0] tape_audio = test_tone                   ? (tone      ? TAPE_LEVEL : -TAPE_LEVEL)
                               : (tape_sound && (tape_running || tape_motor)) ? (tape_src ? TAPE_LEVEL : -TAPE_LEVEL)
                               : 16'sd0;
-assign audio_l = 16'($signed({1'b0, mix_l, 4'b0}) + ms_l + tape_audio + (ms2_out_l >>> 1));
-assign audio_r = 16'($signed({1'b0, mix_r, 4'b0}) + ms_r + tape_audio + (ms2_out_r >>> 1));
+wire signed [17:0] sum_l = 18'($signed({1'b0, mix_l, 4'b0})) + 18'(ms_l) + 18'(tape_audio) + 18'(ms2_out_l);
+wire signed [17:0] sum_r = 18'($signed({1'b0, mix_r, 4'b0})) + 18'(ms_r) + 18'(tape_audio) + 18'(ms2_out_r);
+function automatic logic [15:0] sat16(input logic signed [17:0] x);
+    if (x > 18'sd32767)       sat16 = 16'h7FFF;
+    else if (x < -18'sd32768) sat16 = 16'h8000;
+    else                      sat16 = x[15:0];
+endfunction
+always_ff @(posedge clk_bus) begin
+    audio_l <= sat16(sum_l);
+    audio_r <= sat16(sum_r);
+end
 
 // ---- EXTEND PORT del 520EX (FABC-FABF, solo escritura). Reparto segun el
 // fuente del BOOTMENU y CPCWiki:
