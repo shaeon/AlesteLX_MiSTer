@@ -1,0 +1,217 @@
+; irqrace.asm - ROM de prueba para la simulacion del core (tb_lx, +rom=)
+; Shaeon (Carlos Palmero), para el core AlesteLX_MiSTer.
+;
+; Busca la carrera de SYSTEST en la MiSTer: un programa en MODO USUARIO hace
+; llamadas al sistema nulas sin parar (OUT (F2h),A y salida en el RET, como
+; SYSTEST) mientras el comparador del temporizador (linea 6 del PIC) lanza
+; interrupciones cada 60..123 us (variando el desfase con R). La rutina de
+; interrupcion hace CALL/RET, como el despachador del LX-DOS.
+;
+; Si una interrupcion entra entre OUT (F0h),A (que arma la salida) y el RET
+; que sale, un RET de la rutina sacaria al supervisor a mitad de ella. Lo que
+; no es codigo esta lleno de HALT: un salto perdido acaba en HALT y el banco
+; de pruebas lo dice ("== HALT a los ... ms").
+;
+; Contadores (fisica C0xxxx = esta ROM en la SDRAM): C03F00 llamadas,
+; C03F02 interrupciones desde el usuario, C03F04 desde el nucleo.
+;
+;   z88dk-z80asm -b -oirqrace.rom irqrace.asm
+;   cd sim && make ROM=irqrace/irqrace.rom PLUSARGS="+ms=30 +peek=C03F00 +peekn=16"
+; Sin el bloqueo temprano del armado (mmu_native.sv) acaba en HALT a los
+; ~2,8 ms de CPU; con el, 30 ms sin HALT (unas 620 llamadas y 300 interrupciones).
+
+CTRL_USR equ 06h               ; nativo, trampas; bit 0 = 0: armar la salida
+CTRL_SUP equ 07h               ; supervisor; bit 3 = 0: sin bloqueo
+UBANK0   equ 40h               ; usuario: paginas 0-1 en el slot 2
+UBANK1   equ 41h
+WRAP     equ 7F00h
+USTACK   equ 7E00h
+KSP_SAVE equ 4FFEh             ; nucleo: su pila (pagina 1, banco 1 = esta ROM)
+ISTACK   equ 4D00h
+NSYS     equ 3F00h
+NIRQU    equ 3F02h
+NIRQK    equ 3F04h
+CTXU     equ 3F06h             ; 1 = el usuario esta en marcha
+ISP      equ 3F08h
+
+        org 0
+        di
+        jp start
+        defs 38h - $, 76h
+        jp isr                 ; 0038h (el mismo JP en la pagina 0 del usuario)
+        defs 100h - $, 76h
+
+start:  ld sp, 3E00h
+        ld a, 1                ; slot 3: paginas 0-3 = bancos 0-3 (esta ROM)
+        out (0FDh), a
+        ld a, 2
+        out (0FEh), a
+        ld a, 3
+        out (0FFh), a
+        ld hl, 0
+        ld (NSYS), hl
+        ld (NIRQU), hl
+        ld (NIRQK), hl
+        xor a
+        ld (CTXU), a
+        ; ---- memoria del usuario (slot 2), por la pagina 1 del supervisor
+        ld a, UBANK0
+        out (0E9h), a          ; slot 2 pagina 1 -> 40h
+        out (0E8h), a          ; slot 2 pagina 0 -> 40h
+        ld a, 0FBh             ; pagina 1 del supervisor -> slot 2
+        out (0FAh), a
+        ld hl, 4000h           ; su pagina 0 (el principio) llena de HALT
+        ld de, 4001h
+        ld bc, 01FFh
+        ld (hl), 76h
+        ldir
+        ld a, 0C3h
+        ld (4038h), a
+        ld hl, isr
+        ld (4039h), hl
+        ld hl, uimg
+        ld de, 4100h
+        ld bc, uimg_end - uimg
+        ldir
+        ld a, UBANK1           ; su pagina 1: HALT, WRAP y la pila
+        out (0E9h), a
+        ld hl, 7C00h
+        ld de, 7C01h
+        ld bc, 03FFh
+        ld (hl), 76h
+        ldir
+        ld a, 0D3h             ; 7F00h: OUT (F2h),A
+        ld (WRAP), a
+        ld a, 0F2h
+        ld (WRAP + 1), a
+        ld hl, 0100h
+        ld (USTACK - 2), hl
+        ld a, 0FFh
+        out (0FAh), a          ; el supervisor, todo en el slot 3
+        ld a, 0FAh             ; usuario: paginas 0-1 slot 2, 2-3 slot 3
+        out (0FBh), a
+        ; ---- PIC: linea 6 (temporizador)
+        xor a
+        out (0F1h), a
+        ld a, 36h              ; DISABLE 6
+        out (00h), a
+        ld a, 66h              ; borrar
+        out (00h), a
+        ld a, 16h              ; COMPLETE
+        out (00h), a
+        ld a, 86h              ; prioridad 0
+        out (00h), a
+        ld a, 26h              ; ENABLE 6
+        out (00h), a
+        call tmr_arm
+        im 1
+        ; ---- al usuario
+        ld (KSP_SAVE), sp
+        ld a, CTRL_USR
+        out (0F0h), a
+        ld a, 1
+        ld (CTXU), a
+        ld sp, USTACK - 2
+        ei
+        ret
+
+; ---- comparador: RT + 60..123 us (con R, para barrer el desfase)
+tmr_arm:
+        in a, (0F4h)           ; RT (instantanea)
+        ld l, a
+        in a, (0F5h)
+        ld h, a
+        ld a, r
+        and 3Fh
+        add a, 60
+        ld e, a
+        ld d, 0
+        add hl, de
+        ld a, l
+        out (0F4h), a
+        ld a, h
+        out (0F5h), a          ; arma
+        ret
+
+; ---- llamada: supervisor, con el bloqueo; la vuelta en la pila del usuario
+k_entry:
+        xor a
+        ld (CTXU), a
+        ld (KSP_SAVE), sp
+        ld sp, KSP_SAVE
+        ld a, CTRL_SUP         ; quita el bloqueo
+        out (0F0h), a
+        push hl
+        ld hl, (NSYS)
+        inc hl
+        ld (NSYS), hl
+        pop hl
+        ld a, CTRL_USR
+        out (0F0h), a          ; arma la salida y bloquea
+        ld a, 1
+        ld (CTXU), a
+        ld sp, (KSP_SAVE)
+        ret                    ; sale aqui
+
+; ---- IM 1
+isr:    ex af, af'
+        ld a, (CTXU)
+        or a
+        jr z, isr_k
+        ld (ISP), sp           ; desde el usuario
+        ld sp, ISTACK
+        xor a
+        ld (CTXU), a
+        push hl
+        ld hl, (NIRQU)
+        inc hl
+        ld (NIRQU), hl
+        pop hl
+        ex af, af'
+        call body
+        push af
+        ld a, CTRL_USR
+        out (0F0h), a          ; arma la salida y bloquea
+        ld a, 1
+        ld (CTXU), a
+        pop af
+        ld sp, (ISP)
+        ret                    ; al usuario
+isr_k:  ex af, af'             ; desde el nucleo, con su pila
+        push hl
+        ld hl, (NIRQK)
+        inc hl
+        ld (NIRQK), hl
+        pop hl
+        call body
+        ret
+
+; la rutina: CLAIM / COMPLETE en el PIC, rearma el comparador; acaba en EI;
+; RETI y hace un CALL/RET por el camino, como el despachador del LX-DOS
+body:   push af
+        push bc
+        push de
+        push hl
+        xor a
+        out (0F1h), a
+        in a, (01h)            ; CLAIM
+        ld a, 16h
+        out (00h), a           ; COMPLETE 6
+        call tmr_arm
+        pop hl
+        pop de
+        pop bc
+        pop af
+        ei
+        reti
+
+; ---- el programa de usuario (en su 0100h)
+uimg:
+uloop:  ld a, 3
+        call WRAP
+        jr uloop
+uimg_end:
+
+        defs 7F02h - $, 76h
+        jp k_entry             ; 7F02h del supervisor (tras el OUT (F2h),A)
+        defs 10000h - $, 76h

@@ -239,6 +239,15 @@ module mmu_native (
                     supervisor_exit_pending <= 1'b0;
                     if (is_syscall_trigger) int_hold <= 1'b1;   // la llamada: bloqueo
                 end
+                // El armado de la salida (OUT (F0h),A con el bit 0 a 0 y el 1 a 1)
+                // bloquea ya durante la escritura, como la llamada. Si esperara al
+                // strobe (dos flancos despues de soltar WR), la CPU muestrea INT al
+                // final de ese mismo OUT y puede aceptar una interrupcion con la
+                // salida ya armada: el primer RET de la rutina sacaria al supervisor
+                // a mitad de ella (el cuelgue de SYSTEST, sim/irqrace).
+                if (is_mmu_access && is_write && cpu_a[4:0] == CONTROL_REG_ADDR[4:0] &&
+                    !cpu_din[0] && cpu_din[1])
+                    int_hold <= 1'b1;
                 // Al pasar a legacy (bit 1 a 0, el 520EX), como antes: sale en
                 // el M1 siguiente
                 else if (supervisor_exit_pending && m1_detected && !reg_ctrl_native_mode) begin
