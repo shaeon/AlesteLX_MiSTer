@@ -12,33 +12,18 @@ namespace MMURegisterAddress {
     constexpr uint16_t MMIO_PAGE      = 0x00F1; // Регистр страницы MMIO
     constexpr uint16_t SYSCALL        = 0x00F2; // SysCall регистр (триггер)
     constexpr uint16_t CONTROL        = 0x00F0; // Регистр управления
-    constexpr uint16_t SUPER_SLOT     = 0x00FA; // Регистр слота супервизора
-    constexpr uint16_t USER_SLOT      = 0x00FB; // Регистр пользовательского слота
-    
-    // Банковые регистры для текущего слота
-    constexpr uint16_t BANK_0         = 0x00FC; // Банк 0 (для текущего слота)
-    constexpr uint16_t BANK_1         = 0x00FD; // Банк 1 (для текущего слота)
-    constexpr uint16_t BANK_2         = 0x00FE; // Банк 2 (для текущего слота)
-    constexpr uint16_t BANK_3         = 0x00FF; // Банк 3 (для текущего слота)
-    
-    // Расширенные банковые регистры (прямой доступ)
-    constexpr uint16_t BANK_4         = 0x00E0; // Банк 0 (Slot 0, Bank 0)
-    constexpr uint16_t BANK_5         = 0x00E1; // Банк 1 (Slot 0, Bank 1)
-    constexpr uint16_t BANK_6         = 0x00E2; // Банк 2 (Slot 0, Bank 2)
-    constexpr uint16_t BANK_7         = 0x00E3; // Банк 3 (Slot 0, Bank 3)
-    constexpr uint16_t BANK_8         = 0x00E4; // Банк 4 (Slot 1, Bank 0)
-    constexpr uint16_t BANK_9         = 0x00E5; // Банк 5 (Slot 1, Bank 1)
-    constexpr uint16_t BANK_10        = 0x00E6; // Банк 6 (Slot 1, Bank 2)
-    constexpr uint16_t BANK_11        = 0x00E7; // Банк 7 (Slot 1, Bank 3)
-    constexpr uint16_t BANK_12        = 0x00E8; // Банк 8 (Slot 2, Bank 0)
-    constexpr uint16_t BANK_13        = 0x00E9; // Банк 9 (Slot 2, Bank 1)
-    constexpr uint16_t BANK_14        = 0x00EA; // Банк 10 (Slot 2, Bank 2)
-    constexpr uint16_t BANK_15        = 0x00EB; // Банк 11 (Slot 2, Bank 3)
-    constexpr uint16_t BANK_16        = 0x00EC; // Банк 12 (Slot 3, Bank 0)
-    constexpr uint16_t BANK_17        = 0x00ED; // Банк 13 (Slot 3, Bank 1)
-    constexpr uint16_t BANK_18        = 0x00EE; // Банк 14 (Slot 3, Bank 2)
-    constexpr uint16_t BANK_19        = 0x00EF; // Банк 15 (Slot 3, Bank 3)
-    
+    // Mapper v3: two mirror-symmetric sets (A4 picks the set)
+    constexpr uint16_t SUPER_SLOT     = 0x00EB; // SLOT_SUPER
+    constexpr uint16_t USER_SLOT      = 0x00FB; // SLOT_USER
+    constexpr uint16_t SUPER_BANK_0   = 0x00EC; // SUPER_MAPPER_0..3: ECh-EFh
+    constexpr uint16_t BANK_0         = 0x00FC; // USER_MAPPER_0..3: FCh-FFh
+    constexpr uint16_t BANK_1         = 0x00FD;
+    constexpr uint16_t BANK_2         = 0x00FE;
+    constexpr uint16_t BANK_3         = 0x00FF;
+    constexpr uint16_t GATE_LO        = 0x00E8; // GATE (16 bits)
+    constexpr uint16_t GATE_HI        = 0x00E9;
+    constexpr uint16_t FREE_E0        = 0x00E0; // E0h-E7h, EAh: free (read FFh)
+
     // Legacy SysCall (для обратной совместимости)
     constexpr uint16_t SYSCALL_LEGACY = 0xF200; // Legacy SysCall порт
 };

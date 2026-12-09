@@ -19,10 +19,15 @@
 ;   cd sim && make ROM=irqrace/irqrace.rom PLUSARGS="+ms=30 +peek=C03F00 +peekn=16"
 ; Sin el bloqueo temprano del armado (mmu_native.sv) acaba en HALT a los
 ; ~2,8 ms de CPU; con el, 30 ms sin HALT (unas 620 llamadas y 300 interrupciones).
+;
+; Mapper v3 (9-12-2026): el supervisor usa ECh-EFh y el usuario FBh/FCh-FFh;
+; GATE = WRAP (7F00h); el vector de la interrupcion ya se lee con el mapa del
+; supervisor, asi que la pagina 0 del usuario no necesita el JP en 0038h.
+; Con el mapper v3: 20 ms sin HALT (395 llamadas y 197 interrupciones).
 
 CTRL_USR equ 06h               ; nativo, trampas; bit 0 = 0: armar la salida
 CTRL_SUP equ 07h               ; supervisor; bit 3 = 0: sin bloqueo
-UBANK0   equ 40h               ; usuario: paginas 0-1 en el slot 2
+UBANK0   equ 40h               ; usuario: paginas 0-1 en los bancos 40h-41h (D00000h)
 UBANK1   equ 41h
 WRAP     equ 7F00h
 USTACK   equ 7E00h
@@ -42,39 +47,32 @@ ISP      equ 3F08h
         defs 100h - $, 76h
 
 start:  ld sp, 3E00h
-        ld a, 1                ; slot 3: paginas 0-3 = bancos 0-3 (esta ROM)
-        out (0FDh), a
+        ld a, 1                ; supervisor: paginas 0-3 = bancos 0-3 (esta ROM)
+        out (0EDh), a
         ld a, 2
-        out (0FEh), a
+        out (0EEh), a
         ld a, 3
-        out (0FFh), a
+        out (0EFh), a
         ld hl, 0
         ld (NSYS), hl
         ld (NIRQU), hl
         ld (NIRQK), hl
         xor a
         ld (CTXU), a
-        ; ---- memoria del usuario (slot 2), por la pagina 1 del supervisor
+        ; ---- memoria del usuario, por la pagina 1 del supervisor
         ld a, UBANK0
-        out (0E9h), a          ; slot 2 pagina 1 -> 40h
-        out (0E8h), a          ; slot 2 pagina 0 -> 40h
-        ld a, 0FBh             ; pagina 1 del supervisor -> slot 2
-        out (0FAh), a
+        out (0EDh), a          ; pagina 1 del supervisor -> 40h
         ld hl, 4000h           ; su pagina 0 (el principio) llena de HALT
         ld de, 4001h
         ld bc, 01FFh
         ld (hl), 76h
         ldir
-        ld a, 0C3h
-        ld (4038h), a
-        ld hl, isr
-        ld (4039h), hl
         ld hl, uimg
         ld de, 4100h
         ld bc, uimg_end - uimg
         ldir
         ld a, UBANK1           ; su pagina 1: HALT, WRAP y la pila
-        out (0E9h), a
+        out (0EDh), a
         ld hl, 7C00h
         ld de, 7C01h
         ld bc, 03FFh
@@ -86,10 +84,22 @@ start:  ld sp, 3E00h
         ld (WRAP + 1), a
         ld hl, 0100h
         ld (USTACK - 2), hl
-        ld a, 0FFh
-        out (0FAh), a          ; el supervisor, todo en el slot 3
-        ld a, 0FAh             ; usuario: paginas 0-1 slot 2, 2-3 slot 3
-        out (0FBh), a
+        ld a, 1
+        out (0EDh), a          ; el supervisor, otra vez sus bancos 0-3
+        ld a, 0FFh             ; usuario: todo en el slot 3; paginas 0-1 suyas,
+        out (0FBh), a          ; 2-3 las de esta ROM
+        ld a, UBANK0
+        out (0FCh), a
+        ld a, UBANK1
+        out (0FDh), a
+        ld a, 2
+        out (0FEh), a
+        ld a, 3
+        out (0FFh), a
+        xor a                  ; GATE = WRAP
+        out (0E8h), a
+        ld a, WRAP / 256
+        out (0E9h), a
         ; ---- PIC: linea 6 (temporizador)
         xor a
         out (0F1h), a

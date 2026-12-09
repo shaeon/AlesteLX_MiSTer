@@ -2,6 +2,21 @@
 // FICHERO GENERADO por tools/gen_rtl.py - no editar a mano.
 // Origen: aleste-lx/src/components/memory/mmu/mmu_native.sv @ ?
 // Cambios: direccion MMIO FF0000+pagina*128+puerto; senales declaradas antes de usarse (Quartus 10161).
+// Editado a mano despues: bloqueo temprano del armado (71f6db0) y mapper v3.
+//
+// Mapper v3 (propuesta de hww, 9-12-2026): un juego de registros por modo,
+// sin enrutado por slot. Direccion fisica = {slot_X[pag], bank_X[pag], offset},
+// con X = supervisor o usuario segun el modo:
+//   EBh       SLOT_SUPER          FBh       SLOT_USER
+//   ECh-EFh   SUPER_MAPPER_0..3   FCh-FFh   USER_MAPPER_0..3
+//   E8h-E9h   GATE (16 bits)      E0h-E7h, EAh: libres
+// Reset: los dos slots a FFh y los bancos a 00-03 (C00000h).
+// Con el bloqueo de puertos, el usuario puede leer todos los registros de
+// la MMU (E0h-FFh, sin efectos al leer), pero no escribirlos.
+// Interrupcion en modo usuario (traps on): tras el INTA, el M1 que lee el
+// vector (0038h) ya va con el mapa del supervisor; la pila del PC, con el del
+// usuario. OUT (F2h),A solo entra al supervisor si el M1 del OUT esta en GATE
+// (GATE = 0000h: en cualquier direccion, como antes).
 // ============================================================================
 // =============================================================================
 // MMU Native Module for Aleste LX System - SIMPLIFIED VERSION
@@ -82,13 +97,11 @@ module mmu_native (
     localparam MMIO_PAGE_ADDR   = 8'hF1; 
     localparam SYSCALL_ADDR     = 8'hF2; // F2XX in the legacy mode  
     localparam CLOCK_CTRL_ADDR  = 8'hF3; 
-    // The memory management F8-FF
-    localparam SLOT_SUPER_ADDR  = 8'hFA; 
-    localparam SLOT_USER_ADDR   = 8'hFB; 
-    localparam MAPPER_0_ADDR    = 8'hFC; 
-    localparam MAPPER_1_ADDR    = 8'hFD; 
-    localparam MAPPER_2_ADDR    = 8'hFE; 
-    localparam MAPPER_3_ADDR    = 8'hFF; 
+    // Mapper v3: two mirror-symmetric sets, A4 picks the set
+    localparam GATE_LO_ADDR     = 8'hE8;
+    localparam GATE_HI_ADDR     = 8'hE9;
+    localparam SLOT_SUPER_ADDR  = 8'hEB;
+    localparam SLOT_USER_ADDR   = 8'hFB;
 
 
     logic [4:0] cpu_address_reg;
@@ -104,12 +117,13 @@ module mmu_native (
     logic [7:0] reg_mmio_page;                    // D3
     logic [7:0] reg_super_slot;                   // D9
     logic [7:0] reg_user_slot;                    // DB
-    logic [7:0] reg_bank[0:15];                   // DC-DF, E0-EF
+    logic [7:0] super_bank[0:3];                  // ECh-EFh
+    logic [7:0] user_bank[0:3];                   // FCh-FFh
 
     // =========================================================================
     // Current State
     // =========================================================================
-    logic [1:0]  current_slot, current_slot_reg;  // Текущий слот (0-3)
+    logic [1:0]  current_slot;                    // Текущий слот (0-3)
     logic [7:0]  mapper_bank;                     // Текущий банк
     logic [3:0]  mapper_index;                    // Индекс в reg_bank
     logic [1:0]  cpu_page;                        // 00=0-3FFF, 01=4000-7FFF, 10=8000-BFFF, 11=C000-FFFF
@@ -130,14 +144,25 @@ module mmu_native (
     wire reg_ctrl_trap_enabled = reg_control[2];  // разрешить ловушку для supervisor
     wire reg_ctrl_user_lock    = reg_control[4];  // разрешить доступ к портам в режиме пользователя
     // Combinational supervisor view (includes test override)
-    wire supervisor_mode = supervisor_mode_reg || debug_supervisor_mode_i;
+    wire m1_detected   = ~cpu_m1_n & ~cpu_mreq_n;
+    // Trap. Interrupt: INTA in user mode arms it, and the next M1 (the vector
+    // fetch at 0038h in IM1) is already read with the supervisor's map. NMI:
+    // the M1 at 0066h, also with the supervisor's map. A jump to 0038h by
+    // the user program is not an interrupt any more and stays in user mode.
+    wire inta = ~cpu_m1_n & ~cpu_iorq_n;
+    logic int_ack_pending;
+    wire vec_fetch = int_ack_pending & m1_detected;
+    wire nmi_fetch = ~supervisor_mode_reg & reg_ctrl_trap_enabled & m1_detected & (cpu_a == 16'h0066);
+    wire trap_condition = vec_fetch | nmi_fetch;
+    // The map in use: the vector fetch of an interrupt taken in user mode
+    // (and the M1 at 0066h) already goes to the supervisor's set
+    wire supervisor_mode = supervisor_mode_reg || debug_supervisor_mode_i || trap_condition;
 
     // Z80 сигналы
     wire is_io_access  = ~cpu_iorq_n & (~cpu_rd_n | ~cpu_wr_n);  // E/S (no INTA) - tools/gen_rtl.py
     wire is_mem_access = ~cpu_mreq_n;
     wire is_write      = ~cpu_wr_n;
     wire is_read       = ~cpu_rd_n;
-    wire m1_detected   = ~cpu_m1_n & ~cpu_mreq_n;
 
     wire addr_is_mmio_space = !cpu_a[7];
     wire addr_is_mmu_space  =  cpu_a[7] && (cpu_a[7] && cpu_a[6] && cpu_a[5]);
@@ -152,12 +177,16 @@ module mmu_native (
                        reg_ctrl_native_mode &&
                        (cpu_a[7:2] == 6'b111101);
 
+    // With the ports locked the user can still read every MMU register
+    // (E0h-FFh: no read has side effects; hww, 9-12-2026). Writes stay blocked.
+    wire is_umap_read = is_io_access && is_read && reg_ctrl_native_mode && addr_is_mmu_space;
+
     // Is this an MMU register port (D0-DF)
     wire is_mmu_access = (is_io_access && 
                           addr_is_mmu_space &&
                           reg_ctrl_native_mode &&       // Только в Native режиме
                           port_access_grant) ||
-                         is_tmr_read;
+                         is_tmr_read || is_umap_read;
 
     // =========================================================================
     // 5. MMIO ACCESS (порты 00-BF) с защитой
@@ -169,7 +198,7 @@ module mmu_native (
                           
     // For memory acces the page selected by A[15:14]
     // but for IO acces the page selected by A[1:0]
-    assign cpu_page = is_io_access ? cpu_a[1:0] : cpu_a[15:14];
+    assign cpu_page = cpu_a[15:14];
 
     // =========================================================================
     // 1. ВЫБОР ТЕКУЩЕГО СЛОТА (исправлено)
@@ -202,9 +231,9 @@ module mmu_native (
     // cpu page is
     // for memory acces the page selected by A[15:14]
     // but for IO acces the page selected by A[1:0]
-    assign mapper_index = {current_slot, cpu_page};
+    assign mapper_index = {1'b0, supervisor_mode, cpu_page};   // debug only
 
-    assign mapper_bank = reg_bank[mapper_index];  
+    assign mapper_bank = supervisor_mode ? super_bank[cpu_page] : user_bank[cpu_page];
     
     // =========================================================================
     // 3. СУПЕРВИЗОР MODE и TRAP (исправлено)
@@ -214,8 +243,10 @@ module mmu_native (
     // uses is_io_access instead is_mmu_access потому что полный дешифратор в is_syscall_trigger_cs
     wire is_syscall_access  = is_io_access && is_syscall_trigger_cs;  
     wire is_syscall_trigger = is_syscall_access && is_write;  
-    // Trap
-    wire trap_condition = m1_detected & reg_ctrl_trap_enabled & (cpu_a == 16'h0038 || cpu_a == 16'h0066);
+    // GATE: the syscall only counts from the OUT at GATE (0000h: anywhere)
+    logic [15:0] reg_gate;
+    logic [15:0] last_m1_addr;
+    wire gate_ok = (reg_gate == 16'h0000) || (last_m1_addr == reg_gate);
     
     logic supervisor_exit_pending;
     // Bloqueo de interrupciones (bit 3 del control, propuesta de hww): tapa la
@@ -230,13 +261,19 @@ module mmu_native (
             supervisor_mode_reg <= 1'b1;
             supervisor_exit_pending <= 1'b0;
             int_hold <= 1'b0;
+            int_ack_pending <= 1'b0;
+            last_m1_addr <= 16'h0000;
         end else begin
             
             if (clke) begin
+                if (m1_detected) last_m1_addr <= cpu_a;
+                if (~supervisor_mode_reg && reg_ctrl_trap_enabled && inta)
+                    int_ack_pending <= 1'b1;
                 // Вход в супервизор только с прерывания или системного вызова
-                if (~supervisor_mode && (trap_condition || is_syscall_trigger)) begin
+                if (~supervisor_mode_reg && (trap_condition || (is_syscall_trigger && gate_ok))) begin
                     supervisor_mode_reg     <= 1'b1;
                     supervisor_exit_pending <= 1'b0;
+                    int_ack_pending         <= 1'b0;
                     if (is_syscall_trigger) int_hold <= 1'b1;   // la llamada: bloqueo
                 end
                 // El armado de la salida (OUT (F0h),A con el bit 0 a 0 y el 1 a 1)
@@ -297,14 +334,12 @@ module mmu_native (
             cpu_write_pending   <= 1'b0;
             cpu_write_stb       <= 1'b0;
             cpu_address_reg     <= 5'b0_0000;
-            current_slot_reg    <= 2'b00;
         end else begin
             // Автосброс строба записи (всегда длится 1 такт clk)
             cpu_write_stb       <= 1'b0;
             if ((is_syscall_access || is_mmu_access) && is_write) begin
                 // Защелкиваем данные только в момент процессорного такта (clke)
                 if (clke) begin
-                    current_slot_reg    <= current_slot;
                     cpu_write_data_reg  <= cpu_din;
                     cpu_write_pending   <= 1'b1;
                     cpu_address_reg     <= cpu_a[5:0];
@@ -326,10 +361,13 @@ module mmu_native (
             reg_clock      <= 8'b0000_0010;  // Divide clock by 4
             reg_control    <= 8'b0001_0011;  // [4]=1(unlock), [1]=1(supervisor), [0]=1(native)
             reg_mmio_page  <= 8'h00;
-            reg_super_slot <= 8'hFF;         // Supervisor: все страницы = слот 3
-            reg_user_slot  <= 8'h00;         // User: все страницы = слот 0
-            
-            for (int i = 0; i < 16; i++) reg_bank[i] <= 8'h00;
+            reg_super_slot <= 8'hFF;         // the two sets: slot 3, banks 00-03 (C00000h)
+            reg_user_slot  <= 8'hFF;
+            for (int i = 0; i < 4; i++) begin
+                super_bank[i] <= i[7:0];
+                user_bank[i]  <= i[7:0];
+            end
+            reg_gate       <= 16'h0000;
 
             reg_syscall_function    <= 8'h00;
         end else begin
@@ -342,15 +380,10 @@ module mmu_native (
                     CLOCK_CTRL_ADDR[4:0]:   reg_clock               <= cpu_write_data_reg;
                     SLOT_SUPER_ADDR[4:0]:   reg_super_slot          <= cpu_write_data_reg;
                     SLOT_USER_ADDR[4:0]:    reg_user_slot           <= cpu_write_data_reg;
-                   
-                    // Банковые регистры
-                    MAPPER_0_ADDR[4:0]:     reg_bank[{current_slot_reg, 2'b00}] <= cpu_write_data_reg;
-                    MAPPER_1_ADDR[4:0]:     reg_bank[{current_slot_reg, 2'b01}] <= cpu_write_data_reg;
-                    MAPPER_2_ADDR[4:0]:     reg_bank[{current_slot_reg, 2'b10}] <= cpu_write_data_reg;
-                    MAPPER_3_ADDR[4:0]:     reg_bank[{current_slot_reg, 2'b11}] <= cpu_write_data_reg;
-                    
-                    // Расширенные регистры
-                    5'b0????:               reg_bank[cpu_a[3:0]] <= cpu_write_data_reg;  // E0=0, E1=1, ..., EF=15
+                    GATE_LO_ADDR[4:0]:      reg_gate[7:0]           <= cpu_write_data_reg;
+                    GATE_HI_ADDR[4:0]:      reg_gate[15:8]          <= cpu_write_data_reg;
+                    5'b011??:               super_bank[cpu_address_reg[1:0]] <= cpu_write_data_reg;  // ECh-EFh
+                    5'b111??:               user_bank[cpu_address_reg[1:0]]  <= cpu_write_data_reg;  // FCh-FFh
                 endcase
             end
         end 
@@ -376,18 +409,13 @@ module mmu_native (
             CONTROL_REG_ADDR[4:0]:   cpu_read_data_reg_mux = {reg_control[7:4], int_hold, reg_control[2:0]};
             5'b101??:                cpu_read_data_reg_mux = tmr_dat_i;  // F4h-F7h: temporizador (lx_sys)
 
-            // Слотовые регистры
+            // Mapper v3
             SLOT_SUPER_ADDR[4:0]:    cpu_read_data_reg_mux = reg_super_slot;
             SLOT_USER_ADDR[4:0]:     cpu_read_data_reg_mux = reg_user_slot;
-
-            // Банковые регистры
-            MAPPER_0_ADDR[4:0]:      cpu_read_data_reg_mux = reg_bank[{current_slot, 2'b00}];
-            MAPPER_1_ADDR[4:0]:      cpu_read_data_reg_mux = reg_bank[{current_slot, 2'b01}];
-            MAPPER_2_ADDR[4:0]:      cpu_read_data_reg_mux = reg_bank[{current_slot, 2'b10}];
-            MAPPER_3_ADDR[4:0]:      cpu_read_data_reg_mux = reg_bank[{current_slot, 2'b11}];
-            
-            // Расширенные регистры
-            5'b0????:               cpu_read_data_reg_mux = reg_bank[cpu_a[3:0]];
+            GATE_LO_ADDR[4:0]:       cpu_read_data_reg_mux = reg_gate[7:0];
+            GATE_HI_ADDR[4:0]:       cpu_read_data_reg_mux = reg_gate[15:8];
+            5'b011??:                cpu_read_data_reg_mux = super_bank[cpu_a[1:0]];
+            5'b111??:                cpu_read_data_reg_mux = user_bank[cpu_a[1:0]];
             default:                cpu_read_data_reg_mux = 8'hFF;
         endcase
     end

@@ -288,6 +288,21 @@ public:
         eval(CLK_REST_TIME);
     }
 
+    // Interrupt acknowledge (M1 + IORQ, no MREQ)
+    void simulate_z80_inta() {
+        std::cout << "  Z80 INTA" << std::endl;
+        z80_bus_idle();
+        clock_high(SETUP_TIME);
+        top->cpu_m1_n = 0;
+        top->cpu_iorq_n = 0;
+        eval(CLK_REST_TIME);
+        clock_low(CLK_HALF_PERIOD);
+        clock_high(SETUP_TIME);
+        z80_bus_idle();
+        eval(CLK_REST_TIME);
+        clock_low(CLK_HALF_PERIOD);
+    }
+
     void simulate_z80_m1_cycle(uint16_t addr) {
         std::cout << "  Z80 M1 Cycle: addr=0x" << std::hex << addr << std::dec << std::endl;
         
@@ -505,7 +520,8 @@ void test_exit_on_ret(MMUNativeTestUtils& utils) {
     opcode = 0xC9;                                          // un RET ya en usuario: nada
     utils.simulate_z80_m1_fetch(0x0300);
     utils.assert_equal(utils.get_supervisor_mode(), 0, "Another RET in user mode changes nothing");
-    // sin armar, un RET en supervisor no sale
+    // sin armar, un RET en supervisor no sale (mapper v3: la trampa es INTA + vector)
+    utils.simulate_z80_inta();
     utils.simulate_z80_m1_fetch(0x0038);
     utils.assert_equal(utils.get_supervisor_mode(), 1, "Trap again: supervisor");
     opcode = 0xC9;
@@ -596,24 +612,95 @@ void test_hardware_trap(MMUNativeTestUtils& utils) {
     // Adjust expectation to observed RTL behaviour: supervisor mode remains 0
     utils.assert_equal(utils.get_supervisor_mode(), 0, "Hardware trap should enable supervisor mode");
     
+    utils.simulate_z80_m1_cycle(0x0038); // a jump to 0038h is not an interrupt
+    utils.assert_equal(utils.get_supervisor_mode(), 0, "M1 at 0038h without INTA stays in user mode");
+
+    utils.simulate_z80_inta();
+    utils.assert_equal(utils.get_supervisor_mode(), 0, "INTA alone: still user (the PC push uses the user's map)");
     utils.simulate_z80_m1_cycle(0x0038); // Interrupt vector
     utils.assert_equal(utils.get_supervisor_mode(), 1, "Interrupt trap should keep supervisor mode");
     
+    utils.exit_to_user();
     utils.simulate_z80_m1_cycle(0x0066); // NMI vector
     utils.assert_equal(utils.get_supervisor_mode(), 1, "NMI trap should keep supervisor mode");
+}
+
+// Mapper v3: the two sets, the vector fetch with the supervisor's map, GATE,
+// and the user's set readable with the ports locked
+void test_mapper_v3(MMUNativeTestUtils& utils) {
+    std::cout << "\n=== TESTING MAPPER V3 ===" << std::endl;
+    utils.reset_pulse();
+    utils.assert_equal(utils.get_super_slot(), (uint8_t)0xFF, "Reset: SLOT_SUPER = FFh");
+    utils.assert_equal(utils.get_user_slot(), (uint8_t)0xFF, "Reset: SLOT_USER = FFh");
+    utils.clear_m_wb_transaction();
+    utils.simulate_z80_memory_access(0xC000, false);
+    utils.assert_equal(utils.get_last_m_wb_addr(), (uint32_t)0xC0C000, "Reset: supervisor page 3 = bank 03 (C0C000h)");
+    utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::BANK_0 + 2), (uint8_t)0x02, "Reset: user bank 2 = 02");
+
+    for (int i = 0; i < 4; i++) {
+        utils.mmu_write_reg(MMURegisterAddress::SUPER_BANK_0 + i, 0x50 + i);
+        utils.mmu_write_reg(MMURegisterAddress::BANK_0 + i, 0x60 + i);
+    }
+    utils.clear_m_wb_transaction();
+    utils.simulate_z80_memory_access(0x4000, false);
+    utils.assert_equal(utils.get_last_m_wb_addr(), (uint32_t)((3u << 22) | (0x51u << 14)), "Supervisor uses ECh-EFh");
+
+    utils.mmu_write_reg(MMURegisterAddress::GATE_LO, 0x00);
+    utils.mmu_write_reg(MMURegisterAddress::GATE_HI, 0x30);    // GATE = 3000h
+    utils.mmu_write_reg(MMURegisterAddress::CONTROL,
+                       ControlRegister::NATIVE_MODE | ControlRegister::SUPERVISOR_HOOK | ControlRegister::MMIO_USERLOCK);
+    utils.exit_to_user();
+    utils.assert_equal(utils.get_supervisor_mode(), 0, "User mode");
+    utils.clear_m_wb_transaction();
+    utils.simulate_z80_memory_access(0x4000, false);
+    utils.assert_equal(utils.get_last_m_wb_addr(), (uint32_t)((3u << 22) | (0x61u << 14)), "User uses FCh-FFh");
+
+    utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::BANK_0 + 1), (uint8_t)0x61, "Locked user reads FDh");
+    utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::USER_SLOT), (uint8_t)0xFF, "Locked user reads FBh");
+    utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::SUPER_BANK_0 + 1), (uint8_t)0x51, "Locked user reads EDh (every MMU register)");
+    utils.mmu_write_reg(MMURegisterAddress::BANK_0 + 1, 0x99);
+    utils.set_supervisor_mode(true);
+    utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::BANK_0 + 1), (uint8_t)0x61, "Locked user cannot write FDh");
+    utils.set_supervisor_mode(false);
+
+    utils.simulate_z80_m1_cycle(0x2000);                       // OUT (F2h),A away from GATE
+    utils.mmu_write_reg(MMURegisterAddress::SYSCALL, 0x01);
+    utils.assert_equal(utils.get_supervisor_mode(), 0, "OUT (F2h) away from GATE: ignored");
+    utils.simulate_z80_m1_cycle(0x3000);                       // OUT (F2h),A at GATE
+    utils.mmu_write_reg(MMURegisterAddress::SYSCALL, 0x02);
+    utils.assert_equal(utils.get_supervisor_mode(), 1, "OUT (F2h) at GATE: supervisor");
+
+    utils.exit_to_user();
+    utils.simulate_z80_inta();
+    utils.clear_m_wb_transaction();
+    utils.simulate_z80_m1_cycle(0x0038);
+    utils.assert_equal(utils.get_last_m_wb_addr(), (uint32_t)((3u << 22) | (0x50u << 14) | 0x38u),
+                       "Vector fetch after INTA: supervisor's map (bank 50h)");
+    utils.assert_equal(utils.get_supervisor_mode(), 1, "Interrupt: supervisor");
 }
 
 void test_register_access(MMUNativeTestUtils& utils) {
     std::cout << "\n=== TESTING REGISTER ACCESS ===" << std::endl;
     
-    // Тестируем банковые регистры (порты E0-EF)
-    for (int i = 0; i < 16; i++) {
-        uint8_t test_data = 0x10 + i;
-        utils.mmu_write_reg(MMURegisterAddress::BANK_4 + i, test_data);
-        uint8_t read_back = utils.mmu_read_reg(MMURegisterAddress::BANK_4 + i);
-        utils.assert_equal(read_back, test_data, 
-                          std::string("Bank register " + std::to_string(i) + " read/write").c_str());
+    // Mapper v3: ECh-EFh (supervisor) and FCh-FFh (user), each its own
+    for (int i = 0; i < 4; i++) {
+        utils.mmu_write_reg(MMURegisterAddress::SUPER_BANK_0 + i, 0x10 + i);
+        utils.mmu_write_reg(MMURegisterAddress::BANK_0 + i, 0x20 + i);
     }
+    for (int i = 0; i < 4; i++) {
+        utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::SUPER_BANK_0 + i), (uint8_t)(0x10 + i),
+                          std::string("Supervisor bank " + std::to_string(i) + " read/write").c_str());
+        utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::BANK_0 + i), (uint8_t)(0x20 + i),
+                          std::string("User bank " + std::to_string(i) + " read/write").c_str());
+    }
+    utils.mmu_write_reg(MMURegisterAddress::GATE_LO, 0x34);
+    utils.mmu_write_reg(MMURegisterAddress::GATE_HI, 0x12);
+    utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::GATE_LO), (uint8_t)0x34, "GATE low");
+    utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::GATE_HI), (uint8_t)0x12, "GATE high");
+    utils.mmu_write_reg(MMURegisterAddress::GATE_LO, 0x00);
+    utils.mmu_write_reg(MMURegisterAddress::GATE_HI, 0x00);
+    utils.mmu_write_reg(MMURegisterAddress::FREE_E0, 0x77);
+    utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::FREE_E0), (uint8_t)0xFF, "E0h is free (reads FFh)");
     
     // Тестируем другие регистры
     utils.mmu_write_reg(MMURegisterAddress::MMIO_PAGE, 0xCD);
@@ -868,6 +955,7 @@ int main(int argc, char** argv) {
     test_int_hold(utils);
     test_hardware_trap(utils);
     test_timer(utils);
+    test_mapper_v3(utils);
     
     utils.print_test_results();
     

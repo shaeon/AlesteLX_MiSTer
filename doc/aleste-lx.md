@@ -221,11 +221,44 @@ Sound). Pruebas unitarias: `sim/unit/mmu_native` (`test_exit_on_ret` y
 igual en el core y en el emulador): en una trampa (M1 de 0038h/0066h) el cambio se registra en el mismo
 M1, cuando la dirección de ese código de operación ya ha salido: el código de
 operación se lee con el mapa anterior; sus operandos, la pila y lo que sigue,
-con el nuevo. Por eso en 0038h tiene que haber el mismo código de operación en
-los dos mapas (en la prueba, el mismo `JP` en las dos páginas 0). La llamada
+con el nuevo. Por eso en 0038h tenía que haber el mismo código de operación en
+los dos mapas (en la prueba, el mismo `JP` en las dos páginas 0). Con el mapper
+v3 (abajo) ya no: tras el INTA, el vector se lee entero con el mapa del
+supervisor. La llamada
 `OUT (F2h),A` cambia en la propia escritura. En la salida, el `C9` del `RET`
 se lee con el mapa del supervisor, y la pila del `RET` y lo que sigue, con el
 del usuario (`MAPTEST.COM` y `MAPTEST2.COM` de ahora).
+
+**Mapper v3** (propuesta de hww, 9-12-2026; `rtl/core/mmu_native.sv`,
+alestelx y la BIOS a la vez). Cada modo tiene su juego de registros, sin
+enrutado por slot: dirección física = {slot_X[página], banco_X[página],
+desplazamiento}, con X el del modo en curso.
+
+| Puerto | Supervisor | | Puerto | Usuario |
+|---|---|---|---|---|
+| EBh | SLOT_SUPER | | FBh | SLOT_USER |
+| ECh-EFh | SUPER_MAPPER_0..3 | | FCh-FFh | USER_MAPPER_0..3 |
+| E8h-E9h | GATE (16 bits) | | | |
+
+- E0h-E7h y EAh quedan libres (leen FFh). Reset: los dos slots a FFh y los
+  bancos a 00-03 (C00000h).
+- Con el bloqueo de puertos, el usuario puede **leer** todos los registros de
+  la MMU (E0h-FFh, sin efectos al leer) y el temporizador; no escribirlos.
+  Sin bloqueo (usuario de confianza), un programa de MSX usa FCh-FFh
+  directamente sin tocar el mapa del núcleo.
+- **Interrupción en modo usuario** (trampas activas): tras el INTA, el M1 que
+  lee el vector (0038h en IM 1) va ya con el mapa del supervisor; el PC se
+  guarda antes, en la pila del usuario y con su mapa. La rutina no necesita
+  leer esa pila: la vuelta es la salida en el `RET`, que la lee con el mapa
+  del usuario. Un salto del usuario a 0038h ya no es una interrupción. La NMI
+  (M1 de 0066h) lee también su código de operación con el mapa del
+  supervisor.
+- **GATE**: `OUT (F2h),A` solo pasa al supervisor si el M1 de ese `OUT` está en
+  GATE (GATE = 0000h: desde cualquier sitio, como antes). El núcleo sigue en
+  GATE+2 con su mapa. Así el usuario no elige por dónde entra.
+- Pruebas: `sim/unit/mmu_native` (`test_mapper_v3`, 84 comprobaciones) y
+  `sim/irqrace` (20 ms sin HALT: 395 llamadas, 197 interrupciones, con la
+  página 0 del usuario llena de HALT).
 
 **Prototipo** (`dos/test/sys/systest.asm`, `SYSTEST.COM` en
 `sd/LXDOS.DSK`):
