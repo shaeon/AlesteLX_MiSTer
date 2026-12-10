@@ -292,7 +292,9 @@ wire m2_cyc = m2_busy;
 assign ld_ack = m2_ack & (m2_owner == 3'd0);
 assign ld_err = m2_err & (m2_owner == 3'd0);
 
-mist_loader #(.ROM_SPLIT(24'h010000)) loader (   // LX.ROM entera (64 KB) en C00000
+// LX.ROM (128 KB): los primeros 64 KB (la BIOS) en C00000, los segundos (los
+// overlays, OVL_*_P1) en EC0000; lo que venga detras (AL512.BIN), en 400000
+mist_loader #(.ROM_SPLIT(24'h010000), .OVL_SPLIT(24'h020000)) loader (
     .clk(clk_bus),
     .rst(system_reset),
     .ioctl_download(ioctl_download),

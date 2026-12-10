@@ -34,7 +34,9 @@ module mist_loader #(
     parameter logic [5:0]  TAPE_INDEX   = 6'd3,
     parameter logic [23:0] TAPE_BASE    = 24'h800000,  // cinta: banco 2 de la SDRAM (4 MB)
     parameter logic [23:0] ROM_BASE     = 24'hC00000,  // arranque de la MMU nativa
-    parameter logic [23:0] ROM_SPLIT    = 24'h004000,  // a partir de aqui el fichero de ROM va a ROM2_BASE
+    parameter logic [23:0] ROM_SPLIT    = 24'h004000,  // a partir de aqui el fichero de ROM va a OVL_BASE
+    parameter logic [23:0] OVL_SPLIT    = 24'h004000,  // ... y a partir de aqui, a ROM2_BASE
+    parameter logic [23:0] OVL_BASE     = 24'hEC0000,  // overlays de la BIOS (segmentos B0h-B3h)
     parameter logic [23:0] ROM2_BASE    = 24'h400000,  // ROMs del modo CPC (AL512.BIN, ver tools/make_rom.py)
     parameter logic [23:0] IMG_BASE     = 24'h000000,
     parameter int          TIMEOUT      = 1023
@@ -83,8 +85,9 @@ module mist_loader #(
         if (ioctl_download && ioctl_wr) begin
             if (is_rom) begin
                 push      = 1'b1;
-                push_data = (ioctl_addr[23:0] < ROM_SPLIT) ? {ROM_BASE + ioctl_addr[23:0], ioctl_dout}
-                                                           : {ROM2_BASE + (ioctl_addr[23:0] - ROM_SPLIT), ioctl_dout};
+                push_data = (ioctl_addr[23:0] < ROM_SPLIT) ? {ROM_BASE + ioctl_addr[23:0], ioctl_dout} :
+                            (ioctl_addr[23:0] < OVL_SPLIT) ? {OVL_BASE + (ioctl_addr[23:0] - ROM_SPLIT), ioctl_dout}
+                                                           : {ROM2_BASE + (ioctl_addr[23:0] - OVL_SPLIT), ioctl_dout};
             end else if (is_img) begin
                 push      = 1'b1;
                 push_data = {IMG_BASE + ioctl_addr[23:0], ioctl_dout};
