@@ -10,7 +10,7 @@
 ;   3F14  VBlanks (16 bits)
 ;   3F16  otras interrupciones (16 bits)
 ; pasmo --bin pictest.asm PICTEST.ROM
-P_MMIOPG    equ 0F1h
+P_MMIOPG    equ 0EAh             ; MMU v4a: pagina MMIO del supervisor (antes F1h)
 PIC_CMD     equ 00h
 PIC_CLAIM   equ 01h
 TMR_LO      equ 0F4h

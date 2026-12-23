@@ -13,6 +13,23 @@
 // Reset: los dos slots a FFh y los bancos a 00-03 (C00000h).
 // Con el bloqueo de puertos, el usuario puede leer todos los registros de
 // la MMU (E0h-FFh, sin efectos al leer), pero no escribirlos.
+//
+// MMU v4a (acordado con hww, 23-12-2026): mismos bloques simetricos, con
+//   E2h-E3h   GATE (antes E8h-E9h)
+//   E7h       MMU_VERSION, solo lectura: 04h
+//   EAh       pagina MMIO del supervisor    FAh  pagina MMIO del usuario
+//             (7 bits; la direccion MMIO usa la del modo en curso)
+//   F1h       EXIT_STATUS: escribir arma la salida (y bloquea interrupciones,
+//             como antes OUT (F0h) con el bit 0 a 0); leer da
+//             b0 supervisor, b1 salida armada, b2 prev_super
+//   F0h       el bit 0 (supervisor) es de solo lectura; el 3 sigue siendo el
+//             bloqueo de interrupciones; native = 0 sigue saliendo del
+//             supervisor en el M1 siguiente (el paso al 520EX)
+//   E8h-E9h, F8h-F9h: leen 00h y no hacen nada (contadores de v4b)
+//   E0h-E1h, E4h-E6h: libres (leen FFh)
+// prev_super se guarda en cada entrada: 0 si viene del usuario (syscall,
+// interrupcion o NMI con traps), 1 si la interrupcion (INTA) o el M1 en 0066h
+// (NMI) llegan ya en supervisor.
 // Interrupcion en modo usuario (traps on): tras el INTA, el M1 que lee el
 // vector (0038h) ya va con el mapa del supervisor; la pila del PC, con el del
 // usuario. OUT (F2h),A solo entra al supervisor si el M1 del OUT esta en GATE
@@ -94,14 +111,18 @@ module mmu_native (
 
     // The control registers F0-F7
     localparam CONTROL_REG_ADDR = 8'hF0; 
-    localparam MMIO_PAGE_ADDR   = 8'hF1; 
+    localparam EXIT_STATUS_ADDR = 8'hF1;  // v4a: arm the exit / status
     localparam SYSCALL_ADDR     = 8'hF2; // F2XX in the legacy mode  
     localparam CLOCK_CTRL_ADDR  = 8'hF3; 
-    // Mapper v3: two mirror-symmetric sets, A4 picks the set
-    localparam GATE_LO_ADDR     = 8'hE8;
-    localparam GATE_HI_ADDR     = 8'hE9;
+    // Mapper v3/v4a: two mirror-symmetric sets, A4 picks the set
+    localparam GATE_LO_ADDR     = 8'hE2;  // v4a (v3: E8h-E9h)
+    localparam GATE_HI_ADDR     = 8'hE3;
+    localparam VERSION_ADDR     = 8'hE7;  // v4a: read-only, MMU_VERSION
+    localparam MMIO_SUPER_ADDR  = 8'hEA;  // v4a: one MMIO page per mode
+    localparam MMIO_USER_ADDR   = 8'hFA;
     localparam SLOT_SUPER_ADDR  = 8'hEB;
     localparam SLOT_USER_ADDR   = 8'hFB;
+    localparam MMU_VERSION      = 8'h04;
 
 
     logic [4:0] cpu_address_reg;
@@ -114,7 +135,9 @@ module mmu_native (
     // =========================================================================
     logic [7:0] reg_clock;                        // Clock divider 
     logic [7:0] reg_control;                      // D7: [4]=mmio_userlock, [1]=supervisor, [0]=native
-    logic [7:0] reg_mmio_page;                    // D3
+    logic [6:0] reg_mmio_super;                   // EAh
+    logic [6:0] reg_mmio_user;                    // FAh
+    logic       prev_super;                       // F1h bit 2
     logic [7:0] reg_super_slot;                   // D9
     logic [7:0] reg_user_slot;                    // DB
     logic [7:0] super_bank[0:3];                  // ECh-EFh
@@ -200,6 +223,9 @@ module mmu_native (
     // but for IO acces the page selected by A[1:0]
     assign cpu_page = cpu_a[15:14];
 
+    // v4a: the MMIO page of the mode in use (EAh supervisor, FAh user)
+    wire [6:0] mmio_page = supervisor_mode ? reg_mmio_super : reg_mmio_user;
+
     // =========================================================================
     // 1. ВЫБОР ТЕКУЩЕГО СЛОТА (исправлено)
     // =========================================================================
@@ -249,6 +275,7 @@ module mmu_native (
     wire gate_ok = (reg_gate == 16'h0000) || (last_m1_addr == reg_gate);
     
     logic supervisor_exit_pending;
+    logic m1_q;                                   // v4a: M1 on the previous clke
     // Bloqueo de interrupciones (bit 3 del control, propuesta de hww): tapa la
     // peticion de interrupcion a la CPU (sigue pendiente en el PIC) durante las
     // secciones criticas. Lo pone OUT (F2h),A al entrar (el nucleo lo quita
@@ -263,10 +290,13 @@ module mmu_native (
             int_hold <= 1'b0;
             int_ack_pending <= 1'b0;
             last_m1_addr <= 16'h0000;
+            prev_super <= 1'b0;
+            m1_q <= 1'b0;
         end else begin
             
             if (clke) begin
                 if (m1_detected) last_m1_addr <= cpu_a;
+                m1_q <= m1_detected;
                 if (~supervisor_mode_reg && reg_ctrl_trap_enabled && inta)
                     int_ack_pending <= 1'b1;
                 // Вход в супервизор только с прерывания или системного вызова
@@ -274,16 +304,22 @@ module mmu_native (
                     supervisor_mode_reg     <= 1'b1;
                     supervisor_exit_pending <= 1'b0;
                     int_ack_pending         <= 1'b0;
+                    prev_super              <= 1'b0;            // v4a: entered from the user
                     if (is_syscall_trigger) int_hold <= 1'b1;   // la llamada: bloqueo
                 end
+                // v4a: an interrupt or an NMI taken already in supervisor mode
+                // (only on the first cycle of the M1 at 0066h: the same M1 that
+                // entered from the user would otherwise set it on its next cycles)
+                if (supervisor_mode_reg && (inta || (m1_detected && !m1_q && cpu_a == 16'h0066)))
+                    prev_super <= 1'b1;
                 // El armado de la salida (OUT (F0h),A con el bit 0 a 0 y el 1 a 1)
                 // bloquea ya durante la escritura, como la llamada. Si esperara al
                 // strobe (dos flancos despues de soltar WR), la CPU muestrea INT al
                 // final de ese mismo OUT y puede aceptar una interrupcion con la
                 // salida ya armada: el primer RET de la rutina sacaria al supervisor
                 // a mitad de ella (el cuelgue de SYSTEST, sim/irqrace).
-                if (is_mmu_access && is_write && cpu_a[4:0] == CONTROL_REG_ADDR[4:0] &&
-                    !cpu_din[0] && cpu_din[1])
+                // v4a: the exit is armed by OUT (F1h),A (any value)
+                if (is_mmu_access && is_write && cpu_a[4:0] == EXIT_STATUS_ADDR[4:0])
                     int_hold <= 1'b1;
                 // Al pasar a legacy (bit 1 a 0, el 520EX), como antes: sale en
                 // el M1 siguiente
@@ -307,11 +343,17 @@ module mmu_native (
                 int_hold                <= 1'b0;                // la salida quita el bloqueo
             end
 
-            // Запрос на выход (из порта D7)
+            // v4a: OUT (F1h),A arms the exit (and holds the interrupts);
+            // OUT (F0h),A with native = 0 still leaves on the next M1 (520EX),
+            // otherwise it sets the hold from bit 3 (bit 0 is read-only)
             if (cpu_write_stb) begin
-                if (cpu_address_reg == CONTROL_REG_ADDR[4:0] && !cpu_write_data_reg[0]) begin
+                if (cpu_address_reg == EXIT_STATUS_ADDR[4:0]) begin
                     supervisor_exit_pending <= 1'b1;
-                    int_hold <= cpu_write_data_reg[1];       // armar la salida: bloqueo (no al pasar a legacy)
+                    int_hold <= 1'b1;
+                end
+                else if (cpu_address_reg == CONTROL_REG_ADDR[4:0] && !cpu_write_data_reg[1]) begin
+                    supervisor_exit_pending <= 1'b1;         // al legacy: sale en el M1 siguiente
+                    int_hold <= 1'b0;
                 end
                 else if (cpu_address_reg == CONTROL_REG_ADDR[4:0]) begin
                     int_hold <= cpu_write_data_reg[3];       // el nucleo lo quita con el bit 3 a 0
@@ -360,7 +402,8 @@ module mmu_native (
             // По спецификации: после сброса supervisor=1, native=1, mmio_userlock=1
             reg_clock      <= 8'b0000_0010;  // Divide clock by 4
             reg_control    <= 8'b0001_0011;  // [4]=1(unlock), [1]=1(supervisor), [0]=1(native)
-            reg_mmio_page  <= 8'h00;
+            reg_mmio_super <= 7'h00;
+            reg_mmio_user  <= 7'h00;
             reg_super_slot <= 8'hFF;         // the two sets: slot 3, banks 00-03 (C00000h)
             reg_user_slot  <= 8'hFF;
             for (int i = 0; i < 4; i++) begin
@@ -375,7 +418,8 @@ module mmu_native (
             if (cpu_write_stb) begin
                 casez (cpu_address_reg)
                     CONTROL_REG_ADDR[4:0]:  reg_control             <= cpu_write_data_reg;  // Может изменить supervisor_mode
-                    MMIO_PAGE_ADDR[4:0]:    reg_mmio_page           <= cpu_write_data_reg;
+                    MMIO_SUPER_ADDR[4:0]:   reg_mmio_super          <= cpu_write_data_reg[6:0];
+                    MMIO_USER_ADDR[4:0]:    reg_mmio_user           <= cpu_write_data_reg[6:0];
                     SYSCALL_ADDR[4:0]:      reg_syscall_function    <= cpu_write_data_reg;
                     CLOCK_CTRL_ADDR[4:0]:   reg_clock               <= cpu_write_data_reg;
                     SLOT_SUPER_ADDR[4:0]:   reg_super_slot          <= cpu_write_data_reg;
@@ -404,9 +448,9 @@ module mmu_native (
         casez (cpu_a[4:0])
             // Управляющие регистры
             CLOCK_CTRL_ADDR[4:0]:    cpu_read_data_reg_mux = reg_clock;
-            MMIO_PAGE_ADDR[4:0]:     cpu_read_data_reg_mux = reg_mmio_page;
+            EXIT_STATUS_ADDR[4:0]:   cpu_read_data_reg_mux = {5'b00000, prev_super, supervisor_exit_pending, supervisor_mode_reg};
             SYSCALL_ADDR[4:0]:       cpu_read_data_reg_mux = reg_syscall_function;
-            CONTROL_REG_ADDR[4:0]:   cpu_read_data_reg_mux = {reg_control[7:4], int_hold, reg_control[2:0]};
+            CONTROL_REG_ADDR[4:0]:   cpu_read_data_reg_mux = {reg_control[7:4], int_hold, reg_control[2:1], supervisor_mode_reg};
             5'b101??:                cpu_read_data_reg_mux = tmr_dat_i;  // F4h-F7h: temporizador (lx_sys)
 
             // Mapper v3
@@ -414,6 +458,10 @@ module mmu_native (
             SLOT_USER_ADDR[4:0]:     cpu_read_data_reg_mux = reg_user_slot;
             GATE_LO_ADDR[4:0]:       cpu_read_data_reg_mux = reg_gate[7:0];
             GATE_HI_ADDR[4:0]:       cpu_read_data_reg_mux = reg_gate[15:8];
+            VERSION_ADDR[4:0]:       cpu_read_data_reg_mux = MMU_VERSION;
+            MMIO_SUPER_ADDR[4:0]:    cpu_read_data_reg_mux = {1'b0, reg_mmio_super};
+            MMIO_USER_ADDR[4:0]:     cpu_read_data_reg_mux = {1'b0, reg_mmio_user};
+            5'b0100?, 5'b1100?:      cpu_read_data_reg_mux = 8'h00;   // E8h-E9h, F8h-F9h: v4b
             5'b011??:                cpu_read_data_reg_mux = super_bank[cpu_a[1:0]];
             5'b111??:                cpu_read_data_reg_mux = user_bank[cpu_a[1:0]];
             default:                cpu_read_data_reg_mux = 8'hFF;
@@ -459,7 +507,7 @@ module mmu_native (
         end
         else if (is_mmio_access) begin
             // MMIO: {FF, page, port}
-            m_wb_adr_o = {8'hFF, 2'b00, reg_mmio_page[6:0], cpu_a[6:0]};  // FF0000 + pagina*128 + puerto (tools/gen_rtl.py)
+            m_wb_adr_o = {8'hFF, 2'b00, mmio_page, cpu_a[6:0]};  // FF0000 + pagina*128 + puerto; v4a: la del modo en curso
         end
         else begin
             // MMIO: {FF, page, port}
@@ -508,7 +556,7 @@ module mmu_native (
     // registers
     assign debug_reg_control_o      = reg_control;
     assign int_hold_o               = int_hold;
-    assign debug_reg_mmio_page_o    = reg_mmio_page;
+    assign debug_reg_mmio_page_o    = {1'b0, mmio_page};
     assign debug_reg_super_slot_o   = reg_super_slot;
     assign debug_reg_user_slot_o    = reg_user_slot;
     assign debug_reg_syscall_function_o = reg_syscall_function;

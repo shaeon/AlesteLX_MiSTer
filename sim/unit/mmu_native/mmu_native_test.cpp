@@ -262,6 +262,8 @@ public:
     // dato (ack); la MMU ve el codigo de operacion con el M1 todavia activo
     // Salida del supervisor (en el RET): una lectura de instruccion de un C9
     void exit_to_user() {
+        // v4a: OUT (F1h),A arms the exit (v3: OUT (F0h) with bit 0 = 0)
+        if (get_supervisor_mode()) mmu_write_reg(MMURegisterAddress::EXIT_STATUS, 0x00);
         auto saved = m_wb_read_callback;
         m_wb_read_callback = [](uint32_t) { return (uint8_t)0xC9; };
         simulate_z80_m1_fetch(0x0000);
@@ -506,8 +508,8 @@ void test_exit_on_ret(MMUNativeTestUtils& utils) {
     utils.simulate_z80_m1_fetch(0x0100);
     utils.simulate_z80_m1_fetch(0x0038);
     utils.assert_equal(utils.get_supervisor_mode(), 1, "Trap at 0038h: supervisor");
-    // armar la salida
-    utils.mmu_write_reg(MMURegisterAddress::CONTROL, ControlRegister::NATIVE_MODE | ControlRegister::SUPERVISOR_HOOK);
+    // armar la salida (v4a: OUT (F1h),A)
+    utils.mmu_write_reg(MMURegisterAddress::EXIT_STATUS, 0x00);
     opcode = 0x00;                                          // NOP
     utils.simulate_z80_m1_fetch(0x0200);
     utils.assert_equal(utils.get_supervisor_mode(), 1, "Exit armed: an M1 reading NOP stays in supervisor");
@@ -547,7 +549,9 @@ void test_int_hold(MMUNativeTestUtils& utils) {
     utils.assert_equal(top->int_hold_o, 0, "After reset: no hold");
     // al usuario
     utils.mmu_write_reg(MMURegisterAddress::CONTROL, ControlRegister::NATIVE_MODE | ControlRegister::SUPERVISOR_HOOK);
-    utils.assert_equal(top->int_hold_o, 1, "Arming the exit sets the hold");
+    utils.assert_equal(top->int_hold_o, 0, "v4a: OUT (F0h) with bit 0 = 0 does not arm (no hold)");
+    utils.mmu_write_reg(MMURegisterAddress::EXIT_STATUS, 0x00);
+    utils.assert_equal(top->int_hold_o, 1, "Arming the exit (F1h) sets the hold");
     utils.exit_to_user();
     utils.assert_equal(utils.get_supervisor_mode(), 0, "RET: user mode");
     utils.assert_equal(top->int_hold_o, 0, "RET: the exit releases the hold");
@@ -562,7 +566,7 @@ void test_int_hold(MMUNativeTestUtils& utils) {
     utils.assert_equal(hold_bit(), 0, "Control bit 3 reads 0");
     utils.assert_equal(utils.get_supervisor_mode(), 1, "Still in supervisor");
     // y lo vuelve a poner al armar la salida
-    utils.mmu_write_reg(MMURegisterAddress::CONTROL, ControlRegister::NATIVE_MODE | ControlRegister::SUPERVISOR_HOOK);
+    utils.mmu_write_reg(MMURegisterAddress::EXIT_STATUS, 0x00);
     utils.assert_equal(top->int_hold_o, 1, "Arming the exit: hold set again");
     utils.exit_to_user();
     utils.assert_equal(top->int_hold_o, 0, "RET: hold released, user mode");
@@ -679,6 +683,80 @@ void test_mapper_v3(MMUNativeTestUtils& utils) {
     utils.assert_equal(utils.get_supervisor_mode(), 1, "Interrupt: supervisor");
 }
 
+// MMU v4a (hww, 23-12-2026): GATE at E2h-E3h, MMU_VERSION at E7h, one MMIO
+// page per mode (EAh/FAh), EXIT_STATUS at F1h, F0h bit 0 read-only,
+// E8h-E9h/F8h-F9h read 00h, prev_super latched on every entry
+void test_mmu_v4a(MMUNativeTestUtils& utils) {
+    std::cout << "\n=== TESTING MMU V4A ===" << std::endl;
+    auto top = utils.get_top();
+    auto io_read_addr = [&](uint16_t port) -> uint32_t {
+        utils.clear_m_wb_transaction();
+        top->cpu_a = port; top->cpu_iorq_n = 0; top->cpu_rd_n = 0;
+        utils.clock_tick(); utils.clock_tick();
+        utils.z80_bus_idle();
+        return utils.get_last_m_wb_addr();
+    };
+    auto status = [&]() -> uint8_t { return utils.mmu_read_reg(MMURegisterAddress::EXIT_STATUS); };
+    utils.reset_pulse();
+    utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::VERSION), (uint8_t)0x04, "E7h: MMU_VERSION = 04h");
+    utils.mmu_write_reg(MMURegisterAddress::VERSION, 0x55);
+    utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::VERSION), (uint8_t)0x04, "E7h is read-only");
+    utils.mmu_write_reg(0xE8, 0x12); utils.mmu_write_reg(0xF9, 0x34);
+    utils.assert_equal(utils.mmu_read_reg(0xE8), (uint8_t)0x00, "E8h reads 00h (v4b)");
+    utils.assert_equal(utils.mmu_read_reg(0xE9), (uint8_t)0x00, "E9h reads 00h (v4b)");
+    utils.assert_equal(utils.mmu_read_reg(0xF8), (uint8_t)0x00, "F8h reads 00h (v4b)");
+    utils.assert_equal(utils.mmu_read_reg(0xF9), (uint8_t)0x00, "F9h reads 00h (v4b)");
+    utils.assert_equal(utils.mmu_read_reg(0xE1), (uint8_t)0xFF, "E1h is free (reads FFh)");
+    utils.assert_equal(utils.mmu_read_reg(0xE6), (uint8_t)0xFF, "E6h is free (reads FFh)");
+    utils.assert_equal(status(), (uint8_t)0x01, "F1h after reset: supervisor, not armed");
+    utils.assert_equal((uint8_t)(utils.mmu_read_reg(MMURegisterAddress::CONTROL) & 1), (uint8_t)1, "F0h bit 0 reads the mode (supervisor)");
+
+    // one MMIO page per mode
+    utils.mmu_write_reg(MMURegisterAddress::MMIO_PAGE, 0x05);
+    utils.mmu_write_reg(MMURegisterAddress::MMIO_PAGE_USER, 0x09);
+    utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::MMIO_PAGE_USER), (uint8_t)0x09, "FAh read/write");
+    utils.assert_equal(io_read_addr(0x0012), (uint32_t)(0xFF0000 + 0x05 * 128 + 0x12), "Supervisor: MMIO with page EAh");
+    utils.mmu_write_reg(MMURegisterAddress::CONTROL, ControlRegister::NATIVE_MODE | ControlRegister::SUPERVISOR_HOOK);
+    utils.assert_equal(utils.get_supervisor_mode(), 1, "F0h with bit 0 = 0: still supervisor (bit 0 read-only)");
+    utils.assert_equal(status(), (uint8_t)0x01, "F0h with bit 0 = 0 does not arm the exit");
+    utils.mmu_write_reg(MMURegisterAddress::EXIT_STATUS, 0x00);
+    utils.assert_equal(status(), (uint8_t)0x03, "OUT (F1h),A: exit armed (bit 1)");
+    utils.exit_to_user();
+    utils.assert_equal(utils.get_supervisor_mode(), 0, "RET: user mode");
+    utils.assert_equal(status(), (uint8_t)0x00, "F1h in user mode: 00h");
+    utils.assert_equal((uint8_t)(utils.mmu_read_reg(MMURegisterAddress::CONTROL) & 1), (uint8_t)0, "F0h bit 0 reads the mode (user)");
+    utils.assert_equal(io_read_addr(0x0012), (uint32_t)(0xFF0000 + 0x09 * 128 + 0x12), "User: MMIO with page FAh");
+
+    // prev_super: 0 when entered from the user
+    utils.simulate_z80_inta();
+    utils.simulate_z80_m1_fetch(0x0038);
+    utils.assert_equal(utils.get_supervisor_mode(), 1, "Interrupt from the user: supervisor");
+    utils.assert_equal(status(), (uint8_t)0x01, "prev_super = 0 (entered from the user)");
+    utils.assert_equal(io_read_addr(0x0012), (uint32_t)(0xFF0000 + 0x05 * 128 + 0x12), "Supervisor again: page EAh");
+    // an interrupt taken in supervisor mode: prev_super = 1
+    utils.simulate_z80_inta();
+    utils.simulate_z80_m1_fetch(0x0038);
+    utils.assert_equal(status(), (uint8_t)0x05, "Interrupt in supervisor: prev_super = 1");
+    // NMI from the user (M1 at 0066h over several clocks): prev_super = 0
+    utils.exit_to_user();
+    utils.simulate_z80_m1_fetch(0x0066);
+    utils.assert_equal(utils.get_supervisor_mode(), 1, "NMI from the user: supervisor");
+    utils.assert_equal(status(), (uint8_t)0x01, "NMI from the user: prev_super = 0");
+    // NMI in supervisor: prev_super = 1
+    utils.simulate_z80_m1_fetch(0x0066);
+    utils.assert_equal(status(), (uint8_t)0x05, "NMI in supervisor: prev_super = 1");
+    // syscall from the user: prev_super = 0
+    utils.exit_to_user();
+    utils.mmu_write_reg(MMURegisterAddress::SYSCALL, 0x07);
+    utils.assert_equal(utils.get_supervisor_mode(), 1, "OUT (F2h),A: supervisor");
+    utils.assert_equal(status(), (uint8_t)0x01, "Syscall: prev_super = 0");
+    // the legacy switch still leaves on the next M1
+    utils.mmu_write_reg(MMURegisterAddress::CONTROL, 0x00);
+    utils.simulate_z80_m1_fetch(0x0000);
+    utils.assert_equal(utils.get_supervisor_mode(), 0, "native = 0: leaves on the next M1 (520EX)");
+    utils.reset_pulse();
+}
+
 void test_register_access(MMUNativeTestUtils& utils) {
     std::cout << "\n=== TESTING REGISTER ACCESS ===" << std::endl;
     
@@ -704,7 +782,8 @@ void test_register_access(MMUNativeTestUtils& utils) {
     
     // Тестируем другие регистры
     utils.mmu_write_reg(MMURegisterAddress::MMIO_PAGE, 0xCD);
-    utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::MMIO_PAGE), 0xCD, "MMIO_PAGE register");
+    utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::MMIO_PAGE), 0x4D, "MMIO page (EAh), 7 bits");
+    utils.mmu_write_reg(MMURegisterAddress::MMIO_PAGE, 0x00);
     
     utils.mmu_write_reg(MMURegisterAddress::SUPER_SLOT, 0x02);
     utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::SUPER_SLOT), 0x02, "SUPER_SLOT register");
@@ -956,6 +1035,7 @@ int main(int argc, char** argv) {
     test_hardware_trap(utils);
     test_timer(utils);
     test_mapper_v3(utils);
+    test_mmu_v4a(utils);
     
     utils.print_test_results();
     

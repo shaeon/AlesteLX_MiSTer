@@ -7,7 +7,7 @@
 ; interrupciones cada 60..123 us (variando el desfase con R). La rutina de
 ; interrupcion hace CALL/RET, como el despachador del LX-DOS.
 ;
-; Si una interrupcion entra entre OUT (F0h),A (que arma la salida) y el RET
+; Si una interrupcion entra entre OUT (F1h),A (que arma la salida) y el RET
 ; que sale, un RET de la rutina sacaria al supervisor a mitad de ella. Lo que
 ; no es codigo esta lleno de HALT: un salto perdido acaba en HALT y el banco
 ; de pruebas lo dice ("== HALT a los ... ms").
@@ -24,8 +24,11 @@
 ; GATE = WRAP (7F00h); el vector de la interrupcion ya se lee con el mapa del
 ; supervisor, asi que la pagina 0 del usuario no necesita el JP en 0038h.
 ; Con el mapper v3: 20 ms sin HALT (395 llamadas y 197 interrupciones).
+;
+; MMU v4a (23-12-2026): GATE en E2h-E3h, pagina MMIO del supervisor en EAh y
+; la salida se arma con OUT (F1h),A.
 
-CTRL_USR equ 06h               ; nativo, trampas; bit 0 = 0: armar la salida
+CTRL_USR equ 06h               ; nativo, trampas (v4a: la salida se arma con OUT (F1h),A)
 CTRL_SUP equ 07h               ; supervisor; bit 3 = 0: sin bloqueo
 UBANK0   equ 40h               ; usuario: paginas 0-1 en los bancos 40h-41h (D00000h)
 UBANK1   equ 41h
@@ -96,13 +99,13 @@ start:  ld sp, 3E00h
         out (0FEh), a
         ld a, 3
         out (0FFh), a
-        xor a                  ; GATE = WRAP
-        out (0E8h), a
+        xor a                  ; GATE = WRAP (v4a: E2h-E3h)
+        out (0E2h), a
         ld a, WRAP / 256
-        out (0E9h), a
+        out (0E3h), a
         ; ---- PIC: linea 6 (temporizador)
         xor a
-        out (0F1h), a
+        out (0EAh), a
         ld a, 36h              ; DISABLE 6
         out (00h), a
         ld a, 66h              ; borrar
@@ -118,7 +121,8 @@ start:  ld sp, 3E00h
         ; ---- al usuario
         ld (KSP_SAVE), sp
         ld a, CTRL_USR
-        out (0F0h), a
+        out (0F0h), a          ; nativo, trampas
+        out (0F1h), a          ; v4a: arma la salida y bloquea
         ld a, 1
         ld (CTXU), a
         ld sp, USTACK - 2
@@ -157,7 +161,7 @@ k_entry:
         ld (NSYS), hl
         pop hl
         ld a, CTRL_USR
-        out (0F0h), a          ; arma la salida y bloquea
+        out (0F1h), a          ; arma la salida y bloquea (v4a: F1h)
         ld a, 1
         ld (CTXU), a
         ld sp, (KSP_SAVE)
@@ -181,7 +185,7 @@ isr:    ex af, af'
         call body
         push af
         ld a, CTRL_USR
-        out (0F0h), a          ; arma la salida y bloquea
+        out (0F1h), a          ; arma la salida y bloquea (v4a: F1h)
         ld a, 1
         ld (CTXU), a
         pop af
@@ -203,7 +207,7 @@ body:   push af
         push de
         push hl
         xor a
-        out (0F1h), a
+        out (0EAh), a
         in a, (01h)            ; CLAIM
         ld a, 16h
         out (00h), a           ; COMPLETE 6

@@ -6,7 +6,7 @@
 ;    relleno antes con EEh (ancho 4, alto 2)
 ; Cada paso espera la interrupcion de fin (linea 1 del PIC) y cuenta en 3F12.
 ; 3F10 = A5 al acabar.
-P_MMIOPG    equ 0F1h
+P_MMIOPG    equ 0EAh             ; MMU v4a: pagina MMIO del supervisor (antes F1h)
 PIC_MASKLO  equ 00h
 PIC_CLRLO   equ 07h
 VARS        equ 3F10h

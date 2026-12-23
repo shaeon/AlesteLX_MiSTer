@@ -6,7 +6,7 @@
 ;   3F12  fines de muestra (16 bits)
 ;   3F14  ticks del temporizador de la MS2 (16 bits)
 ; La muestra esta en la imagen en 8000h: direccion fisica C08000h.
-P_MMIOPG    equ 0F1h
+P_MMIOPG    equ 0EAh             ; MMU v4a: pagina MMIO del supervisor (antes F1h)
 PIC_MASKLO  equ 00h
 PIC_STATLO  equ 03h
 PIC_CLRLO   equ 07h

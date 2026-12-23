@@ -9,7 +9,11 @@
 
 namespace MMURegisterAddress {
     // Основные регистры управления
-    constexpr uint16_t MMIO_PAGE      = 0x00F1; // Регистр страницы MMIO
+    constexpr uint16_t MMIO_PAGE      = 0x00EA; // v4a: MMIO page of the supervisor (EAh)
+    constexpr uint16_t MMIO_PAGE_USER = 0x00FA; // v4a: MMIO page of the user (FAh)
+    constexpr uint16_t EXIT_STATUS    = 0x00F1; // v4a: write arms the exit, read = status
+    constexpr uint16_t VERSION        = 0x00E7; // v4a: MMU_VERSION (04h)
+    constexpr uint16_t STUB_E8        = 0x00E8; // v4a: E8h-E9h/F8h-F9h read 00h (v4b counters)
     constexpr uint16_t SYSCALL        = 0x00F2; // SysCall регистр (триггер)
     constexpr uint16_t CONTROL        = 0x00F0; // Регистр управления
     // Mapper v3: two mirror-symmetric sets (A4 picks the set)
@@ -20,9 +24,9 @@ namespace MMURegisterAddress {
     constexpr uint16_t BANK_1         = 0x00FD;
     constexpr uint16_t BANK_2         = 0x00FE;
     constexpr uint16_t BANK_3         = 0x00FF;
-    constexpr uint16_t GATE_LO        = 0x00E8; // GATE (16 bits)
-    constexpr uint16_t GATE_HI        = 0x00E9;
-    constexpr uint16_t FREE_E0        = 0x00E0; // E0h-E7h, EAh: free (read FFh)
+    constexpr uint16_t GATE_LO        = 0x00E2; // GATE (16 bits), v4a (v3: E8h-E9h)
+    constexpr uint16_t GATE_HI        = 0x00E3;
+    constexpr uint16_t FREE_E0        = 0x00E0; // E0h-E1h, E4h-E6h: free (read FFh)
 
     // Legacy SysCall (для обратной совместимости)
     constexpr uint16_t SYSCALL_LEGACY = 0xF200; // Legacy SysCall порт

@@ -59,7 +59,7 @@ concreto, interfaz en registros para ensamblador y envoltorios en C
 **Interrupciones** (`drivers/int`, `int.h`): `int_install()` pone IM 1 con
 todo enmascarado; `int_set_handler(linea, rutina)`, `int_enable(linea)`,
 `int_disable(linea)`. El despachador guarda los registros y la página MMIO
-(puerto F1h, que se puede leer) y repite CLAIM → rutina (A = línea) →
+(puerto EAh, que se puede leer) y repite CLAIM → rutina (A = línea) →
 COMPLETE hasta que CLAIM no da ninguna línea. Las rutinas en C son funciones
 normales `void f(void)`.
 
@@ -199,7 +199,7 @@ acordado (abajo), contando el `LD A,n`, el `CALL` y el contador de llamadas de
 la prueba.
 
 **Salida en el RET** (propuesta de hww). `OUT (F0h),A` con el bit 0 a 0 solo
-**arma** la salida; la MMU sale del supervisor en el M1 que lee un `C9`
+**arma** la salida (desde la v4a, `OUT (F1h),A`); la MMU sale del supervisor en el M1 que lee un `C9`
 (`RET`). Ese código de operación se lee con el mapa del supervisor, y las
 lecturas de la pila del `RET` (la vuelta) ya con el del usuario. Así el núcleo
 restaura AF y el SP del usuario todavía en supervisor, desde su propia pila, y
@@ -262,6 +262,41 @@ desplazamiento}, con X el del modo en curso.
   `sim/irqrace` (20 ms sin HALT: 395 llamadas, 197 interrupciones, con la
   página 0 del usuario llena de HALT).
 
+**MMU v4a** (acordada con hww, 23-12-2026; `rtl/core/mmu_native.sv`, alestelx
+y la BIOS a la vez). Primer paso de la v4 de hww: mueve puertos para que E8h-EFh
+y F8h-FFh sean dos bloques simétricos, y cada modo tiene su página MMIO.
+
+| Puerto | Supervisor | | Puerto | Usuario / global |
+|---|---|---|---|---|
+| E2h-E3h | GATE (antes E8h-E9h) | | F0h | control (bit 0 de solo lectura) |
+| E7h | MMU_VERSION = 04h (solo lectura) | | F1h | EXIT_STATUS |
+| E8h-E9h | (v4b; leen 00h) | | F8h-F9h | (v4b; leen 00h) |
+| EAh | página MMIO del supervisor | | FAh | página MMIO del usuario |
+| EBh, ECh-EFh | SLOT_SUPER, SUPER_MAPPER_0..3 | | FBh, FCh-FFh | SLOT_USER, USER_MAPPER_0..3 |
+
+- **Página MMIO por modo**: los puertos `00h-7Fh` van a FF0000 + página × 128
+  + puerto con la página del modo en curso (EAh en supervisor, FAh en
+  usuario; 7 bits, 00h tras el reset). Al entrar y salir del supervisor ya no
+  hay que guardarla y restaurarla.
+- **F1h = EXIT_STATUS**: `OUT (F1h),A` (cualquier valor) **arma la salida** y
+  pone el bloqueo de interrupciones (antes, `OUT (F0h),A` con el bit 0 a 0).
+  Al leer: bit 0 supervisor, bit 1 salida armada, bit 2 `prev_super`.
+- **`prev_super`** se guarda en cada entrada: 0 si viene del usuario (llamada,
+  interrupción o NMI con las trampas activas), 1 si la interrupción (INTA) o
+  la NMI (M1 de 0066h, solo en el primer ciclo de ese M1) llegan ya en
+  supervisor. La rutina de la NMI lo lee al empezar.
+- **F0h**: el bit 0 dice el modo y no se escribe; el bit 3 sigue siendo el
+  bloqueo de interrupciones (el núcleo lo quita escribiendo 0); escribir el
+  bit 1 (nativo) a 0 sigue saliendo del supervisor en el M1 siguiente (el paso
+  al 520EX).
+- E0h-E1h y E4h-E6h quedan libres (leen FFh). La v4b (contadores
+  INT_OFF/INT_ON en E8h-E9h/F8h-F9h, trampa de `RST 08h`, `RETN` como salida)
+  vendrá después.
+- Pruebas: `sim/unit/mmu_native` (114 comprobaciones, 30 de `test_mmu_v4a`) y
+  `sim/irqrace` (20 ms sin HALT: 395 llamadas y 197 interrupciones, como con
+  la v3; sin el bloqueo temprano del armado en F1h acaba en HALT a las 6
+  llamadas).
+
 **Prototipo** (`dos/test/sys/systest.asm`, `SYSTEST.COM` en
 `sd/LXDOS.DSK`):
 
@@ -274,7 +309,8 @@ desplazamiento}, con X el del modo en curso.
   usuario en 4FFEh (`LD (nn),SP`, que no toca los indicadores), usa su propia
   pila debajo (W1) y quita el bloqueo: la llamada corre con interrupciones si
   el usuario las tenía.
-- **Vuelta**: `PUSH AF` (el resultado); `OUT (F0h),A` (arma y bloquea);
+- **Vuelta**: `PUSH AF` (el resultado); `OUT (F1h),A` (arma y bloquea; antes
+  de la v4a, `OUT (F0h),A`);
   `POP AF`; `LD SP,(4FFEh)`; `RET`. El usuario recibe HL y AF enteros.
 - **Interrupciones en modo usuario**: la rutina de 0038h mira si viene del
   usuario sin tocar la pila (`EX AF,AF'` y una variable de contexto, que se
@@ -397,8 +433,9 @@ arrancar ejecuta `AUTOEXEC.BAT` si lo hay.
 
 ## Mapa de E/S nativo
 
-Puerto `F1h` = página MMIO (se puede leer); los puertos `00h-7Fh` acceden a
-FF0000 + página × 128 + puerto. Las direcciones de DMA son físicas (24 bits): C00000-C0FFFF es la imagen de la
+Puerto `EAh` = página MMIO del supervisor y `FAh` la del usuario (se pueden
+leer; antes de la MMU v4a, `F1h`); los puertos `00h-7Fh` acceden a
+FF0000 + página × 128 + puerto, con la página del modo en curso. Las direcciones de DMA son físicas (24 bits): C00000-C0FFFF es la imagen de la
 BIOS, C40000 la memoria de vídeo del modo 16k1b.
 
 | Página | Dirección | Dispositivo | Fichero |
