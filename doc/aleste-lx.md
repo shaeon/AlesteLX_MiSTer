@@ -217,7 +217,8 @@ que tenía el usuario se conserva, y un `RET` de una rutina de interrupción no
 puede disparar la salida. Al leer el control, el bit 3 dice si hay bloqueo. Al
 pasar a legacy no hay bloqueo. La NMI no se tapa (en legacy la usa la Magic
 Sound). Pruebas unitarias: `sim/unit/mmu_native` (`test_exit_on_ret` y
-`test_int_hold`).
+`test_int_hold`). Desde la MMU v4b, el bloqueo son los contadores
+INT_OFF/INT_ON (abajo).
 
 **Cuándo cambia el mapa** (medido con la primera versión de `MAPTEST2.COM`,
 igual en el core y en el emulador): en una trampa (M1 de 0038h/0066h) el cambio se registra en el mismo
@@ -290,12 +291,54 @@ y F8h-FFh sean dos bloques simétricos, y cada modo tiene su página MMIO.
   bit 1 (nativo) a 0 sigue saliendo del supervisor en el M1 siguiente (el paso
   al 520EX).
 - E0h-E1h y E4h-E6h quedan libres (leen FFh). La v4b (contadores
-  INT_OFF/INT_ON en E8h-E9h/F8h-F9h, trampa de `RST 08h`, `RETN` como salida)
-  vendrá después.
+  INT_OFF/INT_ON en E8h-E9h/F8h-F9h, trampa de `RST 20h`, `RETN` como salida)
+  viene después (abajo).
 - Pruebas: `sim/unit/mmu_native` (114 comprobaciones, 30 de `test_mmu_v4a`) y
   `sim/irqrace` (20 ms sin HALT: 395 llamadas y 197 interrupciones, como con
   la v3; sin el bloqueo temprano del armado en F1h acaba en HALT a las 6
   llamadas).
+
+**MMU v4b** (acordada con hww, 26-12-2026; `mmu_native.sv`, alestelx y la
+BIOS a la vez). MMU_VERSION sigue siendo 04h.
+
+| Puerto | Supervisor | | Puerto | Usuario / global |
+|---|---|---|---|---|
+| E0h-E1h | RST_SRC (solo lectura) | | F0h | bit 3 de solo lectura: interrupciones tapadas |
+| E8h | INT_OFF: escribir suma 1; leer da el contador | | F8h | lo mismo, contador del usuario |
+| E9h | INT_ON: escribir resta 1 (lee 00h) | | F9h | lo mismo, contador del usuario |
+| | | | F1h | EXIT_STATUS: bit 3 = depth_error |
+
+- **Contadores INT_OFF/INT_ON** (sustituyen al bloqueo del bit 3): las
+  interrupciones llegan a la CPU solo con los dos contadores a 0; el bit 3 de
+  F0h lo dice y no se escribe. El usuario solo escribe F8h/F9h (y el resto de
+  la MMU) con los puertos desbloqueados. Al pasar a legacy vuelven a 0.
+- **Entradas y salida**: cada entrada desde el usuario (llamada, `RST 20h`,
+  interrupción, NMI) suma 1 al contador del supervisor; una interrupción o NMI
+  que llega ya en supervisor no suma. El núcleo, ya en su pila, hace
+  `OUT (E9h),A`; para volver, `OUT (E8h),A`, `OUT (F1h),A` con el bit 3 a 0
+  (arma la salida), el SP del usuario y `RET` o `RETN` (`ED 45h`): en ese M1
+  la MMU pasa a usuario y resta 1 (la resta, un ciclo de reloj después, para
+  que el código de operación del bus no pase por la suma: tiempos). Tras `CB` o `ED`, un `C9` no es un `RET`
+  (`CB C9` es `SET 1,C`); el estado de los prefijos se actualiza al acabar cada
+  M1. Ya no hay bloqueo temprano en el armado: lo cubre el `OUT (E8h),A`.
+- **depth_error**: sumar con el contador a 255 o restar con él a 0 lo deja como
+  está, pone el bit 3 de F1h (fijo) y pide una NMI (un pulso de 64 ciclos de
+  reloj de CPU, `nmi_req_o`, que `z80_system.sv` junta con las otras fuentes:
+  la Magic Sound y el depurador; ahí se conectará el futuro controlador de
+  NMI). El supervisor lo borra con `OUT (F1h),A` con el bit 3 a 1, que no arma
+  la salida.
+- **`RST 20h`** (`RST_USER_HOOK`): un M1 en 0020h en modo usuario con las
+  trampas activas entra al supervisor (también un `CALL 0020h`). RST_SRC
+  guarda la dirección de vuelta: la del M1 anterior + 1 (la del `RST` + 1).
+  En la BIOS, `enter_user` pone en 0020h un salto a `env_rst_hook`, que de
+  momento vuelve enseguida.
+- Pruebas: `sim/unit/mmu_native` (157 comprobaciones: los contadores en
+  `test_int_hold`, el resto en `test_mmu_v4b`) y `sim/irqrace` (20 ms sin
+  HALT: 276 llamadas, 137 interrupciones desde el usuario y 70 desde el
+  núcleo, sin depth_error; el programa de usuario espera un poco en cada
+  vuelta para que también lleguen interrupciones en modo usuario) y
+  `sim/v4btest` (ROM suelta: `RST 20h` y RST_SRC, salida con `RETN`,
+  depth_error con su NMI y el borrado; todo como se espera).
 
 **Prototipo** (`dos/test/sys/systest.asm`, `SYSTEST.COM` en
 `sd/LXDOS.DSK`):

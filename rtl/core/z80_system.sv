@@ -188,12 +188,18 @@ module z80_system (
 
     // CPU управления через отладчик ИЛИ внешние сигналы
     assign z80_reset_n = ~(res_i || dbg_cpu_reset);  // Отладчик может сбросить
-    // El bloqueo de interrupciones de la MMU (bit 3 del control) tapa la
-    // peticion; sigue pendiente en el PIC y llega al quitarlo
+    // El bloqueo de interrupciones de la MMU (v4b: algun contador INT_OFF
+    // distinto de 0, bit 3 de F0h) tapa la peticion; sigue pendiente en el
+    // PIC y llega al quitarlo
     logic mmu_int_hold;
     assign z80_int_n = ~(int_req_i & ~mmu_int_hold);
     assign int_ack_o = ~z80_m1_n & ~z80_iorq_n;                   // Только внешние
-    assign z80_nmi_n = ~(nmi_req_i || dbg_cpu_nmi);  // Отладчик может сгенерировать NMI
+    // Fuentes de NMI (v4b): la de fuera (MagicSound en el modo CPC), la del
+    // depurador y depth_error de la MMU (contador de bloqueo fuera de rango).
+    // Aqui se conectara el futuro controlador de NMI.
+    logic mmu_nmi_req;
+    wire  nmi_sources = nmi_req_i || dbg_cpu_nmi || mmu_nmi_req;
+    assign z80_nmi_n = ~nmi_sources;
     assign z80_busrq_n = '1; // Отладчик может запросить шину
     assign z80_wait_n = ~(wbm_z80_wait || dbg_cpu_wait); // От отладчика или wishbone контроллера
 
@@ -383,6 +389,7 @@ module z80_system (
         .reset(~z80_reset_n),
         .native_mode_o(native_mode),
         .int_hold_o(mmu_int_hold),
+        .nmi_req_o(mmu_nmi_req),
 
         .cpu_a(z80_a),
         .cpu_mreq_n(z80_mreq_n),

@@ -30,6 +30,24 @@
 // prev_super se guarda en cada entrada: 0 si viene del usuario (syscall,
 // interrupcion o NMI con traps), 1 si la interrupcion (INTA) o el M1 en 0066h
 // (NMI) llegan ya en supervisor.
+//
+// MMU v4b (hww, 26-12-2026):
+//   E0h-E1h   RST_SRC, solo lectura: la direccion de vuelta (la del RST + 1)
+//             de la ultima trampa de RST 20h (RST_USER_HOOK)
+//   E8h/E9h   INT_OFF/INT_ON del supervisor: escribir E8h suma 1 al contador,
+//             E9h resta 1; leer E8h da el contador (E9h lee 00h)
+//   F8h/F9h   lo mismo para el usuario (el usuario solo con los puertos
+//             desbloqueados)
+//   Las interrupciones llegan a la CPU solo con los dos contadores a 0 (bit 3
+//   de F0h, ahora de solo lectura). Pasar de 255 o bajar de 0 pone depth_error
+//   (bit 3 de F1h) y pide una NMI (nmi_req_o, junto a las demas fuentes).
+//   El supervisor lo borra escribiendo F1h con el bit 3 a 1 (eso no arma la
+//   salida; con el bit 3 a 0, OUT (F1h),A arma la salida como en la v4a).
+//   Cada entrada desde el usuario (syscall, RST 20h, interrupcion, NMI) suma 1
+//   al contador del supervisor; la salida (RET, o RETN = ED 45h) resta 1. El
+//   nucleo, una vez cambiada la pila, hace OUT (E9h),A, y antes de volver
+//   OUT (E8h),A y OUT (F1h),A. La trampa de RST 20h es un M1 en 0020h en modo
+//   usuario con las trampas activas (un CALL 0020h tambien entra).
 // Interrupcion en modo usuario (traps on): tras el INTA, el M1 que lee el
 // vector (0038h) ya va con el mapa del supervisor; la pila del PC, con el del
 // usuario. OUT (F2h),A solo entra al supervisor si el M1 del OUT esta en GATE
@@ -61,7 +79,8 @@ module mmu_native (
     // Operation Modes and Legacy MMU Interface
     // -------------------------------------------------------------------------
     output logic        native_mode_o,
-    output logic        int_hold_o,               // bloqueo de interrupciones (bit 3 del control)
+    output logic        int_hold_o,               // v4b: interrupciones tapadas (algun contador distinto de 0)
+    output logic        nmi_req_o,                // v4b: NMI por depth_error (pulso), junto a las demas fuentes
 
     // -------------------------------------------------------------------------
     // Z80 Bus Interface
@@ -123,6 +142,14 @@ module mmu_native (
     localparam SLOT_SUPER_ADDR  = 8'hEB;
     localparam SLOT_USER_ADDR   = 8'hFB;
     localparam MMU_VERSION      = 8'h04;
+    // v4b
+    localparam RST_SRC_LO_ADDR  = 8'hE0;
+    localparam RST_SRC_HI_ADDR  = 8'hE1;
+    localparam INT_OFF_SUP_ADDR = 8'hE8;
+    localparam INT_ON_SUP_ADDR  = 8'hE9;
+    localparam INT_OFF_USR_ADDR = 8'hF8;
+    localparam INT_ON_USR_ADDR  = 8'hF9;
+    localparam RST_USER_HOOK    = 16'h0020;
 
 
     logic [4:0] cpu_address_reg;
@@ -176,7 +203,9 @@ module mmu_native (
     logic int_ack_pending;
     wire vec_fetch = int_ack_pending & m1_detected;
     wire nmi_fetch = ~supervisor_mode_reg & reg_ctrl_trap_enabled & m1_detected & (cpu_a == 16'h0066);
-    wire trap_condition = vec_fetch | nmi_fetch;
+    // v4b: RST 20h (RST_USER_HOOK) desde el usuario
+    wire rst_fetch = ~supervisor_mode_reg & reg_ctrl_trap_enabled & m1_detected & (cpu_a == RST_USER_HOOK);
+    wire trap_condition = vec_fetch | nmi_fetch | rst_fetch;
     // The map in use: the vector fetch of an interrupt taken in user mode
     // (and the M1 at 0066h) already goes to the supervisor's set
     wire supervisor_mode = supervisor_mode_reg || debug_supervisor_mode_i || trap_condition;
@@ -276,22 +305,61 @@ module mmu_native (
     
     logic supervisor_exit_pending;
     logic m1_q;                                   // v4a: M1 on the previous clke
-    // Bloqueo de interrupciones (bit 3 del control, propuesta de hww): tapa la
-    // peticion de interrupcion a la CPU (sigue pendiente en el PIC) durante las
-    // secciones criticas. Lo pone OUT (F2h),A al entrar (el nucleo lo quita
-    // escribiendo el control con el bit 3 a 0, una vez cambiada la pila) y el
-    // armado de la salida (OUT (F0h),A con el bit 0 a 0); lo quita la salida.
-    logic int_hold;
-    
+    // v4b: contadores de bloqueo de interrupciones (sustituyen a int_hold)
+    logic [7:0]  sup_depth, usr_depth;
+    logic        depth_error;                     // F1h bit 3, fijo hasta que el supervisor lo borra
+    logic [15:0] rst_src;                         // E0h-E1h
+    logic        ed_prev;                         // el ultimo M1 leyo un prefijo ED (para RETN = ED 45h)
+    logic        cb_prev;                         // ... un prefijo CB (CB C9 es SET 1,C, no un RET)
+    logic        ix_prev;                         // ... un DD/FD (DD CB d op: ese CB no va seguido de M1)
+    logic [5:0]  nmi_cnt;                         // pulso de NMI (64 clke)
+    wire         int_masked = (sup_depth != 8'd0) || (usr_depth != 8'd0);   // F0h bit 3
+
+    // Eventos de este ciclo
+    wire entry_ev = clke && ~supervisor_mode_reg && (trap_condition || (is_syscall_trigger && gate_ok));
+    logic [7:0] op_last;                          // codigo de operacion de este M1
+    logic       m1_prev;                          // M1 en el ciclo anterior (sin clke)
+    wire op_ack   = m1_detected && m_wb_ack_i;    // lectura de un codigo de operacion
+    wire exit_ev  = supervisor_mode_reg && supervisor_exit_pending && op_ack &&
+                    ((m_wb_dat_i == 8'hC9 && !ed_prev && !cb_prev) || (ed_prev && m_wb_dat_i == 8'h45));
+    wire legacy_ev = clke && supervisor_exit_pending && m1_detected && !reg_ctrl_native_mode;
+    wire wr_e8 = cpu_write_stb && cpu_address_reg == INT_OFF_SUP_ADDR[4:0];
+    wire wr_e9 = cpu_write_stb && cpu_address_reg == INT_ON_SUP_ADDR[4:0];
+    wire wr_f8 = cpu_write_stb && cpu_address_reg == INT_OFF_USR_ADDR[4:0];
+    wire wr_f9 = cpu_write_stb && cpu_address_reg == INT_ON_USR_ADDR[4:0];
+    wire wr_f1 = cpu_write_stb && cpu_address_reg == EXIT_STATUS_ADDR[4:0];
+
+    // La salida resta 1 un ciclo despues (exit_dec): asi el codigo de operacion
+    // que llega del bus no pasa por la suma (tiempos); el siguiente M1 o la
+    // siguiente escritura de un puerto quedan muy lejos.
+    logic exit_dec;
+
+    // Siguiente valor de un contador: +inc -dec, sin pasar de 0..255 (y error)
+    wire signed [9:0] sup_next = $signed({2'b00, sup_depth}) + $signed({9'd0, entry_ev}) + $signed({9'd0, wr_e8})
+                                 - $signed({9'd0, exit_dec}) - $signed({9'd0, wr_e9});
+    wire signed [9:0] usr_next = $signed({2'b00, usr_depth}) + $signed({9'd0, wr_f8}) - $signed({9'd0, wr_f9});
+    wire sup_err = sup_next < 0 || sup_next > 255;
+    wire usr_err = usr_next < 0 || usr_next > 255;
+
     always_ff @(posedge clk or posedge reset) begin
         if (reset) begin
             supervisor_mode_reg <= 1'b1;
             supervisor_exit_pending <= 1'b0;
-            int_hold <= 1'b0;
             int_ack_pending <= 1'b0;
             last_m1_addr <= 16'h0000;
             prev_super <= 1'b0;
             m1_q <= 1'b0;
+            sup_depth <= 8'd0;
+            usr_depth <= 8'd0;
+            depth_error <= 1'b0;
+            rst_src <= 16'h0000;
+            ed_prev <= 1'b0;
+            cb_prev <= 1'b0;
+            ix_prev <= 1'b0;
+            op_last <= 8'h00;
+            m1_prev <= 1'b0;
+            exit_dec <= 1'b0;
+            nmi_cnt <= 6'd0;
         end else begin
             
             if (clke) begin
@@ -299,66 +367,78 @@ module mmu_native (
                 m1_q <= m1_detected;
                 if (~supervisor_mode_reg && reg_ctrl_trap_enabled && inta)
                     int_ack_pending <= 1'b1;
-                // Вход в супервизор только с прерывания или системного вызова
-                if (~supervisor_mode_reg && (trap_condition || (is_syscall_trigger && gate_ok))) begin
-                    supervisor_mode_reg     <= 1'b1;
-                    supervisor_exit_pending <= 1'b0;
-                    int_ack_pending         <= 1'b0;
-                    prev_super              <= 1'b0;            // v4a: entered from the user
-                    if (is_syscall_trigger) int_hold <= 1'b1;   // la llamada: bloqueo
-                end
                 // v4a: an interrupt or an NMI taken already in supervisor mode
                 // (only on the first cycle of the M1 at 0066h: the same M1 that
                 // entered from the user would otherwise set it on its next cycles)
                 if (supervisor_mode_reg && (inta || (m1_detected && !m1_q && cpu_a == 16'h0066)))
                     prev_super <= 1'b1;
-                // El armado de la salida (OUT (F0h),A con el bit 0 a 0 y el 1 a 1)
-                // bloquea ya durante la escritura, como la llamada. Si esperara al
-                // strobe (dos flancos despues de soltar WR), la CPU muestrea INT al
-                // final de ese mismo OUT y puede aceptar una interrupcion con la
-                // salida ya armada: el primer RET de la rutina sacaria al supervisor
-                // a mitad de ella (el cuelgue de SYSTEST, sim/irqrace).
-                // v4a: the exit is armed by OUT (F1h),A (any value)
-                if (is_mmu_access && is_write && cpu_a[4:0] == EXIT_STATUS_ADDR[4:0])
-                    int_hold <= 1'b1;
-                // Al pasar a legacy (bit 1 a 0, el 520EX), como antes: sale en
-                // el M1 siguiente
-                else if (supervisor_exit_pending && m1_detected && !reg_ctrl_native_mode) begin
-                    supervisor_mode_reg     <= 1'b0;
-                    supervisor_exit_pending <= 1'b0;
-                    int_hold                <= 1'b0;
-                end
+                if (nmi_cnt != 6'd0) nmi_cnt <= nmi_cnt - 6'd1;
             end
 
-            // Salida del supervisor en el RET (propuesta de hww): OUT (F0h) con
-            // el bit 0 a 0 solo la arma; sale cuando un M1 lee un C9 (RET). Ese
+            // Вход в супервизор только с прерывания или системного вызова
+            // (v4b: tambien RST 20h); el contador del supervisor sube en sup_next
+            if (entry_ev) begin
+                supervisor_mode_reg     <= 1'b1;
+                supervisor_exit_pending <= 1'b0;
+                int_ack_pending         <= 1'b0;
+                prev_super              <= 1'b0;            // v4a: entered from the user
+                if (rst_fetch) rst_src  <= last_m1_addr + 16'd1;   // v4b: la vuelta del RST 20h
+            end
+
+            // Prefijos del ultimo M1: ED seguido de 45 = RETN; tras CB o ED, un
+            // C9 no es un RET. Tras DD/FD, el CB va seguido de d y op sin M1.
+            // Se actualizan al terminar el M1 (el ack puede durar varios ciclos).
+            m1_prev <= m1_detected;
+            if (op_ack) op_last <= m_wb_dat_i;
+            if (m1_prev && !m1_detected) begin
+                ed_prev <= (op_last == 8'hED);
+                cb_prev <= (op_last == 8'hCB) && !ix_prev;
+                ix_prev <= (op_last == 8'hDD) || (op_last == 8'hFD);
+            end
+
+            // Salida del supervisor en el RET (propuesta de hww), y desde la v4b
+            // tambien en el RETN (ED 45h, para volver de la NMI al usuario): el
             // codigo de operacion ya se ha leido con el mapa del supervisor, y
-            // las lecturas de la pila del RET (la vuelta) ya se hacen con el del
-            // usuario. Entre el OUT y el RET, el bloqueo de interrupciones
-            // impide que un RET de una rutina de interrupcion dispare la salida.
-            if (supervisor_mode_reg && supervisor_exit_pending && m1_detected &&
-                m_wb_ack_i && m_wb_dat_i == 8'hC9) begin
+            // las lecturas de la pila ya se hacen con el del usuario. Resta 1 al
+            // contador del supervisor (el OUT (E8h),A que el nucleo hace antes
+            // de armar la salida tapa las interrupciones hasta aqui).
+            if (exit_ev) begin
                 supervisor_mode_reg     <= 1'b0;
                 supervisor_exit_pending <= 1'b0;
-                int_hold                <= 1'b0;                // la salida quita el bloqueo
+            end
+            exit_dec <= exit_ev;
+
+            // Al pasar a legacy (bit 1 de F0h a 0, el 520EX): sale en el M1
+            // siguiente y los contadores vuelven a 0 (el 520EX no los conoce)
+            if (legacy_ev) begin
+                supervisor_mode_reg     <= 1'b0;
+                supervisor_exit_pending <= 1'b0;
             end
 
-            // v4a: OUT (F1h),A arms the exit (and holds the interrupts);
-            // OUT (F0h),A with native = 0 still leaves on the next M1 (520EX),
-            // otherwise it sets the hold from bit 3 (bit 0 is read-only)
+            // OUT (F1h),A: con el bit 3 a 1 (en supervisor) borra depth_error;
+            // si no, arma la salida. OUT (F0h),A con native = 0: al legacy.
             if (cpu_write_stb) begin
                 if (cpu_address_reg == EXIT_STATUS_ADDR[4:0]) begin
-                    supervisor_exit_pending <= 1'b1;
-                    int_hold <= 1'b1;
+                    if (!cpu_write_data_reg[3]) supervisor_exit_pending <= 1'b1;
                 end
-                else if (cpu_address_reg == CONTROL_REG_ADDR[4:0] && !cpu_write_data_reg[1]) begin
+                else if (cpu_address_reg == CONTROL_REG_ADDR[4:0] && !cpu_write_data_reg[1])
                     supervisor_exit_pending <= 1'b1;         // al legacy: sale en el M1 siguiente
-                    int_hold <= 1'b0;
-                end
-                else if (cpu_address_reg == CONTROL_REG_ADDR[4:0]) begin
-                    int_hold <= cpu_write_data_reg[3];       // el nucleo lo quita con el bit 3 a 0
-                end
             end
+
+            // Contadores
+            if (legacy_ev) begin
+                sup_depth <= 8'd0;
+                usr_depth <= 8'd0;
+            end else begin
+                sup_depth <= sup_err ? (sup_next < 0 ? 8'd0 : 8'd255) : sup_next[7:0];
+                usr_depth <= usr_err ? (usr_next < 0 ? 8'd0 : 8'd255) : usr_next[7:0];
+            end
+            if ((sup_err || usr_err) && !legacy_ev) begin
+                depth_error <= 1'b1;
+                nmi_cnt     <= 6'd63;                     // pide una NMI
+            end
+            else if (wr_f1 && cpu_write_data_reg[3] && supervisor_mode_reg)
+                depth_error <= 1'b0;
         end
     end
 
@@ -448,9 +528,9 @@ module mmu_native (
         casez (cpu_a[4:0])
             // Управляющие регистры
             CLOCK_CTRL_ADDR[4:0]:    cpu_read_data_reg_mux = reg_clock;
-            EXIT_STATUS_ADDR[4:0]:   cpu_read_data_reg_mux = {5'b00000, prev_super, supervisor_exit_pending, supervisor_mode_reg};
+            EXIT_STATUS_ADDR[4:0]:   cpu_read_data_reg_mux = {4'b0000, depth_error, prev_super, supervisor_exit_pending, supervisor_mode_reg};
             SYSCALL_ADDR[4:0]:       cpu_read_data_reg_mux = reg_syscall_function;
-            CONTROL_REG_ADDR[4:0]:   cpu_read_data_reg_mux = {reg_control[7:4], int_hold, reg_control[2:1], supervisor_mode_reg};
+            CONTROL_REG_ADDR[4:0]:   cpu_read_data_reg_mux = {reg_control[7:4], int_masked, reg_control[2:1], supervisor_mode_reg};
             5'b101??:                cpu_read_data_reg_mux = tmr_dat_i;  // F4h-F7h: temporizador (lx_sys)
 
             // Mapper v3
@@ -461,7 +541,11 @@ module mmu_native (
             VERSION_ADDR[4:0]:       cpu_read_data_reg_mux = MMU_VERSION;
             MMIO_SUPER_ADDR[4:0]:    cpu_read_data_reg_mux = {1'b0, reg_mmio_super};
             MMIO_USER_ADDR[4:0]:     cpu_read_data_reg_mux = {1'b0, reg_mmio_user};
-            5'b0100?, 5'b1100?:      cpu_read_data_reg_mux = 8'h00;   // E8h-E9h, F8h-F9h: v4b
+            RST_SRC_LO_ADDR[4:0]:    cpu_read_data_reg_mux = rst_src[7:0];
+            RST_SRC_HI_ADDR[4:0]:    cpu_read_data_reg_mux = rst_src[15:8];
+            INT_OFF_SUP_ADDR[4:0]:   cpu_read_data_reg_mux = sup_depth;
+            INT_OFF_USR_ADDR[4:0]:   cpu_read_data_reg_mux = usr_depth;
+            INT_ON_SUP_ADDR[4:0], INT_ON_USR_ADDR[4:0]: cpu_read_data_reg_mux = 8'h00;
             5'b011??:                cpu_read_data_reg_mux = super_bank[cpu_a[1:0]];
             5'b111??:                cpu_read_data_reg_mux = user_bank[cpu_a[1:0]];
             default:                cpu_read_data_reg_mux = 8'hFF;
@@ -555,7 +639,8 @@ module mmu_native (
     assign debug_syscall_trigger_o  = is_syscall_trigger;
     // registers
     assign debug_reg_control_o      = reg_control;
-    assign int_hold_o               = int_hold;
+    assign int_hold_o               = int_masked;
+    assign nmi_req_o                = (nmi_cnt != 6'd0);
     assign debug_reg_mmio_page_o    = {1'b0, mmio_page};
     assign debug_reg_super_slot_o   = reg_super_slot;
     assign debug_reg_user_slot_o    = reg_user_slot;

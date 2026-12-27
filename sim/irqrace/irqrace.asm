@@ -27,9 +27,17 @@
 ;
 ; MMU v4a (23-12-2026): GATE en E2h-E3h, pagina MMIO del supervisor en EAh y
 ; la salida se arma con OUT (F1h),A.
+;
+; MMU v4b (26-12-2026): ya no hay bloqueo temprano del armado; lo tapan los
+; contadores INT_OFF/INT_ON. Cada entrada desde el usuario suma 1 (el nucleo lo
+; quita con OUT (E9h),A ya en su pila) y antes de armar se hace OUT (E8h),A; el
+; RET de la salida resta 1. C03F0A: OR de los F1h leidos en cada llamada (el
+; bit 3, depth_error, tiene que quedar a 0).
+;   cd sim && make ROM=$PWD/irqrace/irqrace.rom PLUSARGS="+ms=20 +peek=C03F00 +peekn=12"
+; Con la v4b: 20 ms sin HALT, 276 llamadas, 137 interrupciones desde el usuario
+; y 70 desde el nucleo; C03F0A = 01h (sin depth_error).
 
 CTRL_USR equ 06h               ; nativo, trampas (v4a: la salida se arma con OUT (F1h),A)
-CTRL_SUP equ 07h               ; supervisor; bit 3 = 0: sin bloqueo
 UBANK0   equ 40h               ; usuario: paginas 0-1 en los bancos 40h-41h (D00000h)
 UBANK1   equ 41h
 WRAP     equ 7F00h
@@ -41,6 +49,7 @@ NIRQU    equ 3F02h
 NIRQK    equ 3F04h
 CTXU     equ 3F06h             ; 1 = el usuario esta en marcha
 ISP      equ 3F08h
+XSTAT    equ 3F0Ah             ; v4b: OR de los F1h leidos (bit 3 = depth_error)
 
         org 0
         di
@@ -58,6 +67,8 @@ start:  ld sp, 3E00h
         out (0EFh), a
         ld hl, 0
         ld (NSYS), hl
+        xor a
+        ld (XSTAT), a
         ld (NIRQU), hl
         ld (NIRQK), hl
         xor a
@@ -122,7 +133,8 @@ start:  ld sp, 3E00h
         ld (KSP_SAVE), sp
         ld a, CTRL_USR
         out (0F0h), a          ; nativo, trampas
-        out (0F1h), a          ; v4a: arma la salida y bloquea
+        out (0E8h), a          ; v4b: INT_OFF, tapadas hasta el RET
+        out (0F1h), a          ; arma la salida (06h: bit 3 a 0)
         ld a, 1
         ld (CTXU), a
         ld sp, USTACK - 2
@@ -147,21 +159,25 @@ tmr_arm:
         out (0F5h), a          ; arma
         ret
 
-; ---- llamada: supervisor, con el bloqueo; la vuelta en la pila del usuario
+; ---- llamada: supervisor, tapadas (contador 1); la vuelta en la pila del usuario
 k_entry:
         xor a
         ld (CTXU), a
         ld (KSP_SAVE), sp
         ld sp, KSP_SAVE
-        ld a, CTRL_SUP         ; quita el bloqueo
-        out (0F0h), a
+        out (0E9h), a          ; v4b: INT_ON (la entrada sumo 1)
+        in a, (0F1h)           ; EXIT_STATUS
         push hl
+        ld hl, XSTAT
+        or (hl)
+        ld (hl), a
         ld hl, (NSYS)
         inc hl
         ld (NSYS), hl
         pop hl
+        out (0E8h), a          ; v4b: INT_OFF, tapadas hasta el RET
         ld a, CTRL_USR
-        out (0F1h), a          ; arma la salida y bloquea (v4a: F1h)
+        out (0F1h), a          ; arma la salida (bit 3 a 0)
         ld a, 1
         ld (CTXU), a
         ld sp, (KSP_SAVE)
@@ -174,6 +190,7 @@ isr:    ex af, af'
         jr z, isr_k
         ld (ISP), sp           ; desde el usuario
         ld sp, ISTACK
+        out (0E9h), a          ; v4b: la entrada sumo 1
         xor a
         ld (CTXU), a
         push hl
@@ -184,8 +201,9 @@ isr:    ex af, af'
         ex af, af'
         call body
         push af
+        out (0E8h), a          ; v4b: INT_OFF, tapadas hasta el RET
         ld a, CTRL_USR
-        out (0F1h), a          ; arma la salida y bloquea (v4a: F1h)
+        out (0F1h), a          ; arma la salida (bit 3 a 0)
         ld a, 1
         ld (CTXU), a
         pop af
@@ -221,7 +239,9 @@ body:   push af
 
 ; ---- el programa de usuario (en su 0100h)
 uimg:
-uloop:  ld a, 3
+uloop:  ld b, 6                ; v4b: un rato en modo usuario, para que lleguen
+uwait:  djnz uwait             ; interrupciones tambien aqui (si no, con el
+        ld a, 3                ; desfase del bucle, todas caen en el nucleo)
         call WRAP
         jr uloop
 uimg_end:
