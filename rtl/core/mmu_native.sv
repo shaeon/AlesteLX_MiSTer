@@ -48,6 +48,12 @@
 //   nucleo, una vez cambiada la pila, hace OUT (E9h),A, y antes de volver
 //   OUT (E8h),A y OUT (F1h),A. La trampa de RST 20h es un M1 en 0020h en modo
 //   usuario con las trampas activas (un CALL 0020h tambien entra).
+//
+// MMU v4c (hww, 28-12-2026):
+//   F0h bit 5 = rst20_trap_en (1 tras el reset: F0h = 33h). A 0, RST 20h desde
+//             el usuario no entra al supervisor: sigue en el 0020h de su propio
+//             mapa (CPC, MSX...), sin tocar RST_SRC ni los contadores. Las
+//             interrupciones y la NMI (0066h) siguen entrando.
 // Interrupcion en modo usuario (traps on): tras el INTA, el M1 que lee el
 // vector (0038h) ya va con el mapa del supervisor; la pila del PC, con el del
 // usuario. OUT (F2h),A solo entra al supervisor si el M1 del OUT esta en GATE
@@ -161,7 +167,7 @@ module mmu_native (
     // Internal Registers
     // =========================================================================
     logic [7:0] reg_clock;                        // Clock divider 
-    logic [7:0] reg_control;                      // D7: [4]=mmio_userlock, [1]=supervisor, [0]=native
+    logic [7:0] reg_control;                      // D7: [5]=rst20_trap_en (v4c), [4]=mmio_userlock, [1]=supervisor, [0]=native
     logic [6:0] reg_mmio_super;                   // EAh
     logic [6:0] reg_mmio_user;                    // FAh
     logic       prev_super;                       // F1h bit 2
@@ -193,6 +199,7 @@ module mmu_native (
     wire reg_ctrl_native_mode  = reg_control[1];  // запретить использование легаси регистров
     wire reg_ctrl_trap_enabled = reg_control[2];  // разрешить ловушку для supervisor
     wire reg_ctrl_user_lock    = reg_control[4];  // разрешить доступ к портам в режиме пользователя
+    wire reg_ctrl_rst20_trap   = reg_control[5];  // v4c: RST 20h desde el usuario entra al supervisor
     // Combinational supervisor view (includes test override)
     wire m1_detected   = ~cpu_m1_n & ~cpu_mreq_n;
     // Trap. Interrupt: INTA in user mode arms it, and the next M1 (the vector
@@ -204,7 +211,8 @@ module mmu_native (
     wire vec_fetch = int_ack_pending & m1_detected;
     wire nmi_fetch = ~supervisor_mode_reg & reg_ctrl_trap_enabled & m1_detected & (cpu_a == 16'h0066);
     // v4b: RST 20h (RST_USER_HOOK) desde el usuario
-    wire rst_fetch = ~supervisor_mode_reg & reg_ctrl_trap_enabled & m1_detected & (cpu_a == RST_USER_HOOK);
+    // (v4c: solo con el bit 5 de F0h a 1)
+    wire rst_fetch = ~supervisor_mode_reg & reg_ctrl_trap_enabled & reg_ctrl_rst20_trap & m1_detected & (cpu_a == RST_USER_HOOK);
     wire trap_condition = vec_fetch | nmi_fetch | rst_fetch;
     // The map in use: the vector fetch of an interrupt taken in user mode
     // (and the M1 at 0066h) already goes to the supervisor's set
@@ -481,7 +489,7 @@ module mmu_native (
         if (reset) begin
             // По спецификации: после сброса supervisor=1, native=1, mmio_userlock=1
             reg_clock      <= 8'b0000_0010;  // Divide clock by 4
-            reg_control    <= 8'b0001_0011;  // [4]=1(unlock), [1]=1(supervisor), [0]=1(native)
+            reg_control    <= 8'b0011_0011;  // [5]=1(v4c: trampa de RST 20h), [4]=1(unlock), [1]=1(supervisor), [0]=1(native)
             reg_mmio_super <= 7'h00;
             reg_mmio_user  <= 7'h00;
             reg_super_slot <= 8'hFF;         // the two sets: slot 3, banks 00-03 (C00000h)

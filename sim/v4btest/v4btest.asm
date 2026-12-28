@@ -15,14 +15,17 @@
 ;   3F05    F1h en NMI     09h (supervisor y depth_error)
 ;   3F06    E8h en NMI     01h
 ;   3F07    F1h borrado    01h
-;   3F08    F0h en RST     0Fh (bit 3: interrupciones tapadas)
+;   3F08    F0h en RST     2Fh (bit 3: interrupciones tapadas)
 ;   3F09    AAh            la NMI llego
 ;   3F0A    F8h en NMI     00h (se quedo en 0)
 ;   3F0B    E8h tras E9h   00h
+;   3F0C    v4c            C4h: con el bit 5 de F0h a 0, el RST 20h del usuario
+;                          fue a su propio 0020h
+;   3F0D    E0h en NMI     02h: ese RST no toco RST_SRC
 ;
 ;   z88dk-z80asm -b -ov4btest.rom v4btest.asm
-;   cd sim && make ROM=$PWD/v4btest/v4btest.rom PLUSARGS="+ms=15 +peek=C03F00 +peekn=12"
-; Resultado: HALT a los 12 ms y 02 01 01 01 01 09 01 01 0F AA 00 00 (todo como arriba).
+;   cd sim && make ROM=$PWD/v4btest/v4btest.rom PLUSARGS="+ms=15 +peek=C03F00 +peekn=14"
+; Resultado: HALT a los 12 ms y 02 01 01 01 01 09 01 01 2F AA 00 00 C4 02 (todo como arriba).
 
 UBANK0   equ 40h
 UBANK1   equ 41h
@@ -63,6 +66,10 @@ start:  ld sp, KSTACK
         ld de, 4100h
         ld bc, uimg_end - uimg
         ldir
+        ld hl, u20             ; v4c: su 0020h
+        ld de, 4020h
+        ld bc, u20_end - u20
+        ldir
         ld a, UBANK1           ; su pagina 1: la pila, con 0100h
         out (0EDh), a
         ld hl, 0100h
@@ -80,7 +87,7 @@ start:  ld sp, KSTACK
         ld a, 3
         out (0FFh), a
         ; ---- al usuario
-        ld a, 06h              ; nativo, trampas, puertos desbloqueados
+        ld a, 26h              ; nativo, trampas, RST 20h (v4c), puertos desbloqueados
         out (0F0h), a
         out (0E8h), a          ; INT_OFF hasta el RET
         xor a
@@ -128,6 +135,10 @@ nmi_k:  ld (USP), sp
         out (0E9h), a
         ld a, (vuelta)         ; lo que dejo el usuario (pagina 2: compartida)
         ld (RES + 4), a
+        ld a, (vuelta2)
+        ld (RES + 0Ch), a
+        in a, (0E0h)
+        ld (RES + 0Dh), a
         ld a, 0AAh
         ld (RES + 9), a
         halt
@@ -138,9 +149,19 @@ uimg:
         rst 20h                ; 0101h
         ld a, 1                ; 0102h: de vuelta del RETN
         ld (vuelta), a
+        ld a, 06h              ; v4c: sin la trampa de RST 20h (bit 5 a 0)
+        out (0F0h), a
+        rst 20h                ; va a su propio 0020h (u20)
         out (0F9h), a          ; su INT_ON con el contador a 0: depth_error
 uloop:  jr uloop
 uimg_end:
 
+; ---- su 0020h (v4c)
+u20:    ld a, 0C4h
+        ld (vuelta2), a
+        ret
+u20_end:
+
         defs 8000h - $, 76h
-vuelta: db 0                   ; 8000h: pagina 2 (banco 2, compartido)
+vuelta2: db 0                  ; 8000h: pagina 2 (banco 2, compartida)
+vuelta: db 0

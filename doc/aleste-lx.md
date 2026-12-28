@@ -340,6 +340,19 @@ BIOS a la vez). MMU_VERSION sigue siendo 04h.
   `sim/v4btest` (ROM suelta: `RST 20h` y RST_SRC, salida con `RETN`,
   depth_error con su NMI y el borrado; todo como se espera).
 
+**MMU v4c** (acordada con hww, 28-12-2026). MMU_VERSION sigue siendo 04h.
+
+- **F0h bit 5 = `rst20_trap_en`**, a 1 tras el reset (F0h = 33h). A 1, como en
+  la v4b. A 0, un `RST 20h` del usuario no entra al supervisor: sigue en el
+  0020h de su propio mapa (programas de CPC, MSX...), sin tocar RST_SRC ni los
+  contadores. Las interrupciones, la NMI (0066h) y `OUT (F2h),A` siguen
+  entrando. Es un bit global: si las tareas usan valores distintos, el núcleo
+  lo escribe al cambiar de tarea.
+- `enter_user` escribe 26h en F0h (antes 06h, que ahora apagaría la trampa);
+  en la v4b el bit 5 no hace nada.
+- Pruebas: `sim/unit/mmu_native` (168 comprobaciones, 11 de `test_mmu_v4c`),
+  `sim/v4btest` (C03F0C-0D) y ENVSYS en alestelx (paso 23).
+
 **Prototipo** (`dos/test/sys/systest.asm`, `SYSTEST.COM` en
 `sd/LXDOS.DSK`):
 

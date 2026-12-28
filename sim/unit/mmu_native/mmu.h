@@ -49,7 +49,7 @@ namespace ControlRegister {
     constexpr uint8_t MMIO_USERLOCK      = 0b00010000; // Бит 4: 1=Блокировать доступ к MMIO в user mode
     
     // Reserved bits
-    constexpr uint8_t RESERVED_5         = 0b00100000; // Бит 5: Зарезервировано
+    constexpr uint8_t RST20_TRAP         = 0b00100000; // Bit 5 (v4c): RST 20h from the user traps (1 after reset)
     constexpr uint8_t RESERVED_6         = 0b01000000; // Бит 6: Зарезервировано
     constexpr uint8_t RESERVED_7         = 0b10000000; // Бит 7: Зарезервировано
     

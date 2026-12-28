@@ -804,7 +804,7 @@ void test_mmu_v4b(MMUNativeTestUtils& utils) {
     auto sup = [&]() -> uint8_t { return utils.mmu_read_reg(0xE8); };
     auto tick = [&](int n) { for (int i = 0; i < n; i++) utils.clock_tick(); };
     utils.reset_pulse();
-    utils.mmu_write_reg(MMURegisterAddress::CONTROL, ControlRegister::NATIVE_MODE | ControlRegister::SUPERVISOR_HOOK);
+    utils.mmu_write_reg(MMURegisterAddress::CONTROL, ControlRegister::NATIVE_MODE | ControlRegister::SUPERVISOR_HOOK | ControlRegister::RST20_TRAP);
     utils.exit_to_user();
     utils.assert_equal(utils.get_supervisor_mode(), 0, "User mode");
     // RST 20h at 1234h: the M1 of the RST, then the M1 at 0020h
@@ -875,7 +875,7 @@ void test_mmu_v4b(MMUNativeTestUtils& utils) {
     utils.mmu_write_reg(0xF9, 0x00);
     utils.assert_equal((uint8_t)(status() & 0x08), (uint8_t)0x08, "User INT_ON at 0: depth_error");
     // only the supervisor clears it
-    utils.mmu_write_reg(MMURegisterAddress::CONTROL, ControlRegister::NATIVE_MODE | ControlRegister::SUPERVISOR_HOOK);
+    utils.mmu_write_reg(MMURegisterAddress::CONTROL, ControlRegister::NATIVE_MODE | ControlRegister::SUPERVISOR_HOOK | ControlRegister::RST20_TRAP);
     for (int i = 0; i < 254; i++) utils.mmu_write_reg(0xE9, 0x00);
     utils.exit_to_user();
     utils.assert_equal(utils.get_supervisor_mode(), 0, "User mode, ports unlocked");
@@ -886,10 +886,53 @@ void test_mmu_v4b(MMUNativeTestUtils& utils) {
     utils.assert_equal(utils.mmu_read_reg(0xF8), (uint8_t)1, "Unlocked user: F8h counts");
     utils.mmu_write_reg(0xF9, 0x00);
     utils.reset_pulse();
-    utils.mmu_write_reg(MMURegisterAddress::CONTROL, ControlRegister::NATIVE_MODE | ControlRegister::SUPERVISOR_HOOK | ControlRegister::MMIO_USERLOCK);
+    utils.mmu_write_reg(MMURegisterAddress::CONTROL, ControlRegister::NATIVE_MODE | ControlRegister::SUPERVISOR_HOOK | ControlRegister::RST20_TRAP | ControlRegister::MMIO_USERLOCK);
     utils.exit_to_user();
     utils.mmu_write_reg(0xF8, 0x00);
     utils.assert_equal(utils.mmu_read_reg(0xF8), (uint8_t)0, "Locked user: F8h write ignored");
+    utils.reset_pulse();
+}
+
+// MMU v4c (hww, 28-12-2026): F0h bit 5 = rst20_trap_en
+void test_mmu_v4c(MMUNativeTestUtils& utils) {
+    std::cout << "\n=== TESTING MMU V4C ===" << std::endl;
+    using namespace ControlRegister;
+    auto top = utils.get_top();
+    auto sup = [&]() -> uint8_t { return utils.mmu_read_reg(0xE8); };
+    auto src = [&]() -> uint16_t { return utils.mmu_read_reg(0xE0) | (utils.mmu_read_reg(0xE1) << 8); };
+    utils.reset_pulse();
+    utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::CONTROL), (uint8_t)0x33, "F0h after reset: 33h (bit 5 on)");
+    // bit 5 = 1: as in v4b
+    utils.mmu_write_reg(MMURegisterAddress::CONTROL, NATIVE_MODE | SUPERVISOR_HOOK | RST20_TRAP);
+    utils.exit_to_user();
+    utils.simulate_z80_m1_fetch(0x1234);
+    utils.simulate_z80_m1_fetch(0x0020);
+    utils.assert_equal(utils.get_supervisor_mode(), 1, "Bit 5 = 1: RST 20h enters the supervisor");
+    utils.assert_equal((uint32_t)src(), (uint32_t)0x1235, "RST_SRC latched");
+    utils.exit_to_user();
+    // bit 5 = 0: no entry, nothing latched
+    utils.mmu_write_reg(MMURegisterAddress::CONTROL, NATIVE_MODE | SUPERVISOR_HOOK);
+    utils.simulate_z80_m1_fetch(0x5678);
+    utils.simulate_z80_m1_fetch(0x0020);
+    utils.assert_equal(utils.get_supervisor_mode(), 0, "Bit 5 = 0: RST 20h stays in user mode");
+    utils.assert_equal((uint32_t)src(), (uint32_t)0x1235, "RST_SRC unchanged");
+    utils.assert_equal(sup(), (uint8_t)0, "Counter unchanged");
+    utils.assert_equal(top->int_hold_o, 0, "Interrupts not masked");
+    // interrupts, NMI and syscalls still enter
+    utils.simulate_z80_inta();
+    utils.simulate_z80_m1_fetch(0x0038);
+    utils.assert_equal(utils.get_supervisor_mode(), 1, "Bit 5 = 0: an interrupt still enters");
+    utils.exit_to_user();
+    utils.simulate_z80_m1_fetch(0x0066);
+    utils.assert_equal(utils.get_supervisor_mode(), 1, "Bit 5 = 0: an NMI still enters");
+    utils.exit_to_user();
+    utils.mmu_write_reg(MMURegisterAddress::SYSCALL, 0x01);
+    utils.assert_equal(utils.get_supervisor_mode(), 1, "Bit 5 = 0: OUT (F2h) still enters");
+    utils.exit_to_user();
+    // bit 5 without the traps (bit 2 = 0): no entry either
+    utils.mmu_write_reg(MMURegisterAddress::CONTROL, NATIVE_MODE | RST20_TRAP);
+    utils.simulate_z80_m1_fetch(0x0020);
+    utils.assert_equal(utils.get_supervisor_mode(), 0, "Bit 5 = 1, traps off: no entry");
     utils.reset_pulse();
 }
 
@@ -1173,6 +1216,7 @@ int main(int argc, char** argv) {
     test_mapper_v3(utils);
     test_mmu_v4a(utils);
     test_mmu_v4b(utils);
+    test_mmu_v4c(utils);
     
     utils.print_test_results();
     
