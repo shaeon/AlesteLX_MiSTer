@@ -34,6 +34,7 @@ public:
 
     // Public access methods
     Vmmu_native* get_top() { return top; }
+    uint32_t dbg_count = 0; uint8_t dbg_last = 0;    // E4h: characters sent
     uint8_t get_syscall_trig() { return top->debug_syscall_trigger_o; }
     uint8_t get_syscall_data() { return top->debug_reg_syscall_function_o; }
     uint8_t get_supervisor_mode() { return top->debug_supervisor_mode_o; }
@@ -78,6 +79,7 @@ public:
         handle_m_wb();
         
         if (top->debug_syscall_trigger_o) syscall_trig_seen = true;
+        if (top->dbg_tx_stb_o) { dbg_count++; dbg_last = top->dbg_tx_dat_o; }
     }
 
     void clock_tick() {
@@ -303,6 +305,24 @@ public:
         clock_high(SETUP_TIME);
         z80_bus_idle();
         eval(CLK_REST_TIME);
+    }
+
+    // The CPU takes an NMI: dummy M1 (opcode op) and two PC pushes with
+    // nmi_ack_i, then the M1 at 0066h. push_addr: physical address of a push
+    uint32_t push_addr = 0;
+    void simulate_z80_nmi(uint16_t pc, uint16_t sp, uint8_t op = 0x00) {
+        z80_bus_idle();
+        top->nmi_ack_i = 1;
+        clock_low(CLK_HALF_PERIOD);
+        clock_tick();
+        fetch_opcode(pc, op);
+        simulate_z80_memory_access(sp - 1, true, pc >> 8);
+        simulate_z80_memory_access(sp - 2, true, pc & 0xFF);
+        push_addr = last_m_wb_addr;
+        top->nmi_ack_i = 0;
+        clock_low(CLK_HALF_PERIOD);
+        clock_tick();
+        simulate_z80_m1_fetch(0x0066);
     }
 
     // Interrupt acknowledge (M1 + IORQ, no MREQ)
@@ -781,7 +801,7 @@ void test_mmu_v4a(MMUNativeTestUtils& utils) {
     utils.assert_equal(utils.get_supervisor_mode(), 1, "NMI from the user: supervisor");
     utils.assert_equal(status(), (uint8_t)0x01, "NMI from the user: prev_super = 0");
     // NMI in supervisor: prev_super = 1
-    utils.simulate_z80_m1_fetch(0x0066);
+    utils.simulate_z80_nmi(0x3000, 0x7E00);
     utils.assert_equal(status(), (uint8_t)0x05, "NMI in supervisor: prev_super = 1");
     // syscall from the user: prev_super = 0
     utils.exit_to_user();
@@ -936,6 +956,112 @@ void test_mmu_v4c(MMUNativeTestUtils& utils) {
     utils.reset_pulse();
 }
 
+// NMI controller (E5h, hww, 1-1-2027): always fatal
+void test_nmi_ctrl(MMUNativeTestUtils& utils) {
+    std::cout << "\n=== TESTING NMI CONTROLLER (E5H) ===" << std::endl;
+    using namespace ControlRegister;
+    auto top = utils.get_top();
+    auto rd = [&](uint8_t r) -> uint8_t { return utils.mmu_read_reg(r); };
+    auto tick = [&](int n) { for (int i = 0; i < n; i++) utils.clock_tick(); };
+    const uint8_t base = NATIVE_MODE | SUPERVISOR_HOOK | RST20_TRAP;
+    utils.reset_pulse();
+    utils.assert_equal(rd(0xE5), (uint8_t)0, "E5h after reset: no cause");
+    // depth_error from the user, with the supervisor's page 0 somewhere else
+    utils.mmu_write_reg(MMURegisterAddress::CONTROL, base);
+    utils.mmu_write_reg(0xEB, 0xA8);                 // supervisor: slots 0, 2, 2, 2
+    utils.mmu_write_reg(0xEC, 0x42);
+    utils.mmu_write_reg(0xED, 0x51);                 // supervisor page 1: 2:51h
+    utils.mmu_write_reg(0xFD, 0x61);                 // user page 1: 3:61h
+    utils.exit_to_user();
+    utils.mmu_write_reg(0xF9, 0x00);
+    utils.assert_equal(top->nmi_req_o, 1, "User depth underflow: NMI requested");
+    utils.assert_equal(rd(0xE5), (uint8_t)0, "Cause still 0: not taken yet");
+    utils.simulate_z80_nmi(0x1234, 0x7E00);
+    utils.assert_equal(utils.get_supervisor_mode(), 1, "NMI taken: supervisor");
+    utils.assert_equal(utils.push_addr, (uint32_t)(0x800000 | (0x51 << 14) | 0x3DFE), "PC pushed with the supervisor's map");
+    utils.assert_equal(utils.get_last_m_wb_addr(), (uint32_t)0xC00066, "M1 at 0066h: C00066h (slot 3, bank 0)");
+    utils.assert_equal(rd(0xEC), (uint8_t)0x00, "ECh = 00h");
+    utils.assert_equal(rd(0xEB), (uint8_t)0xAB, "EBh: only page 0 changes to slot 3");
+    utils.assert_equal(rd(0xE5), (uint8_t)2, "E5h = 2 (depth_error)");
+    utils.assert_equal(rd(0xE8), (uint8_t)1, "NMI from the user: supervisor depth 1");
+    utils.assert_equal((uint8_t)(rd(0xF1) & 0x07), (uint8_t)0x01, "F1h: supervisor, not armed, prev_super = 0");
+    // masked until OUT (E5h)
+    tick(400);
+    utils.mmu_write_reg(0xF9, 0x00);
+    tick(4);
+    utils.assert_equal(top->nmi_req_o, 0, "Cause latched: a second NMI is masked");
+    utils.mmu_write_reg(0xE5, 0x00);
+    utils.assert_equal(rd(0xE5), (uint8_t)0, "OUT (E5h): cause cleared");
+    utils.assert_equal(top->nmi_req_o, 1, "... and the masked NMI is requested now");
+    // taken in the supervisor: no +1, prev_super = 1
+    utils.simulate_z80_nmi(0x2000, 0x7E00);
+    utils.assert_equal(rd(0xE8), (uint8_t)1, "NMI in the supervisor: depth unchanged");
+    utils.assert_equal((uint8_t)(rd(0xF1) & 0x07), (uint8_t)0x05, "F1h: prev_super = 1");
+    // external NMI; the dummy M1 reads a C9h with the exit armed: no exit
+    utils.reset_pulse();
+    utils.mmu_write_reg(MMURegisterAddress::CONTROL, base);
+    utils.mmu_write_reg(0xE8, 0x00);
+    utils.mmu_write_reg(MMURegisterAddress::EXIT_STATUS, 0x00);
+    top->ext_nmi_i = 1; tick(3);
+    utils.assert_equal(top->nmi_req_o, 1, "External NMI: requested");
+    utils.simulate_z80_nmi(0x3000, 0x7E00, 0xC9);
+    utils.assert_equal(utils.get_supervisor_mode(), 1, "Armed exit and a C9h on the dummy M1: still supervisor");
+    utils.assert_equal(rd(0xE5), (uint8_t)1, "E5h = 1 (external)");
+    utils.assert_equal((uint8_t)(rd(0xF1) & 0x07), (uint8_t)0x05, "F1h: exit disarmed, prev_super = 1");
+    utils.mmu_write_reg(0xE5, 0x00);
+    tick(400);
+    utils.assert_equal(top->nmi_req_o, 0, "External line still high: no new NMI (edge)");
+    top->ext_nmi_i = 0;
+    // legacy mode: nothing here
+    utils.reset_pulse();
+    utils.mmu_write_reg(MMURegisterAddress::CONTROL, 0x00);
+    utils.simulate_z80_m1_fetch(0x0000);
+    top->ext_nmi_i = 1; tick(4);
+    utils.assert_equal(top->nmi_req_o, 0, "Legacy mode: the external NMI doesn't go through the MMU");
+    top->ext_nmi_i = 0;
+    utils.reset_pulse();
+}
+
+// Debug output port E4h (DBG_PORT_DATA, hww, 1-1-2027)
+void test_dbg_port(MMUNativeTestUtils& utils) {
+    std::cout << "\n=== TESTING DEBUG PORT (E4H) ===" << std::endl;
+    using namespace ControlRegister;
+    auto top = utils.get_top();
+    const uint8_t base = NATIVE_MODE | SUPERVISOR_HOOK | RST20_TRAP;
+    utils.reset_pulse();
+    top->dbg_tx_ready_i = 1;
+    utils.assert_equal(utils.mmu_read_reg(0xE4), (uint8_t)0x01, "E4h: TX_READY = 1, the rest 0");
+    top->dbg_tx_ready_i = 0;
+    utils.assert_equal(utils.mmu_read_reg(0xE4), (uint8_t)0x00, "E4h: FIFO full, TX_READY = 0");
+    top->dbg_tx_ready_i = 1;
+    utils.dbg_count = 0;
+    utils.mmu_read_reg(0xE4);
+    utils.assert_equal(utils.dbg_count, (uint32_t)0, "Reading E4h sends nothing");
+    utils.mmu_write_reg(0xE4, 'A');
+    utils.assert_equal(utils.dbg_count, (uint32_t)1, "Supervisor OUT (E4h): one strobe");
+    utils.assert_equal(utils.dbg_last, (uint8_t)'A', "... with the character");
+    utils.mmu_write_reg(0xE5, 'x'); utils.mmu_write_reg(0xF4, 'x');
+    utils.assert_equal(utils.dbg_count, (uint32_t)1, "E5h and F4h don't send");
+    utils.mmu_write_reg(MMURegisterAddress::CONTROL, base | MMIO_USERLOCK);
+    utils.mmu_write_reg(0xE4, 'B');
+    utils.assert_equal(utils.dbg_count, (uint32_t)2, "Supervisor with the user lock on: sent");
+    utils.exit_to_user();
+    utils.mmu_write_reg(0xE4, 'C');
+    utils.assert_equal(utils.dbg_count, (uint32_t)2, "Locked user: write ignored");
+    utils.assert_equal(utils.mmu_read_reg(0xE4), (uint8_t)0x01, "Locked user: E4h can be read");
+    utils.reset_pulse();
+    utils.mmu_write_reg(MMURegisterAddress::CONTROL, base);
+    utils.exit_to_user();
+    utils.mmu_write_reg(0xE4, 'D');
+    utils.assert_equal(utils.dbg_count, (uint32_t)3, "Unlocked user: sent");
+    utils.assert_equal(utils.dbg_last, (uint8_t)'D', "... with the character");
+    utils.mmu_write_reg(MMURegisterAddress::CONTROL, 0x00);      // legacy (520EX)
+    utils.simulate_z80_m1_fetch(0x0000);
+    utils.mmu_write_reg(0xE4, 'E');
+    utils.assert_equal(utils.dbg_count, (uint32_t)3, "Legacy mode: no debug port");
+    utils.reset_pulse();
+}
+
 void test_register_access(MMUNativeTestUtils& utils) {
     std::cout << "\n=== TESTING REGISTER ACCESS ===" << std::endl;
     
@@ -956,8 +1082,8 @@ void test_register_access(MMUNativeTestUtils& utils) {
     utils.assert_equal(utils.mmu_read_reg(MMURegisterAddress::GATE_HI), (uint8_t)0x12, "GATE high");
     utils.mmu_write_reg(MMURegisterAddress::GATE_LO, 0x00);
     utils.mmu_write_reg(MMURegisterAddress::GATE_HI, 0x00);
-    utils.mmu_write_reg(0xE4, 0x77);
-    utils.assert_equal(utils.mmu_read_reg(0xE4), (uint8_t)0xFF, "E4h is free (reads FFh)");
+    utils.mmu_write_reg(0xE6, 0x77);
+    utils.assert_equal(utils.mmu_read_reg(0xE6), (uint8_t)0xFF, "E6h is free (reads FFh)");
     
     // Тестируем другие регистры
     utils.mmu_write_reg(MMURegisterAddress::MMIO_PAGE, 0xCD);
@@ -1217,6 +1343,8 @@ int main(int argc, char** argv) {
     test_mmu_v4a(utils);
     test_mmu_v4b(utils);
     test_mmu_v4c(utils);
+    test_dbg_port(utils);
+    test_nmi_ctrl(utils);
     
     utils.print_test_results();
     

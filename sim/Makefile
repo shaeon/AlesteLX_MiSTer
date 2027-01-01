@@ -52,7 +52,7 @@ SRCS    := $(H)/components/reset/reset_controller.sv \
            $(H)/components/interconnect/wishbone/wb_wdt_simple.sv \
            $(C)/tv80lx.v $(C)/mmu_native.sv \
            $(C)/vga_timing.sv $(C)/video_ctrl_vga.sv \
-           $(C)/mist_loader.sv $(C)/cpc/UM6845R.v $(C)/cpc/cpc_video.sv $(C)/cpc/kbd_520ex.sv $(C)/cpc/rtc146818.sv $(C)/cpc/magic_sound.sv $(C)/cpc/serial_mouse.sv $(C)/cpc/kempston_mouse.v $(C)/cpc/symbiface_mouse.v $(C)/cpc/multiplay_mouse.v $(C)/cpc/amx_mouse.v $(C)/cpc/tzxplayer.sv $(C)/cpc/u765.sv $(C)/YM2149.sv $(C)/lx/lx_sys.sv $(C)/lx/lx_ms2.sv $(C)/lx/lx_dma.sv $(C)/lx/lx_input.sv $(GPU_SRCS) $(C)/lx/lx_gpu.sv $(C)/aleste_lx_core.sv \
+           $(C)/mist_loader.sv $(C)/cpc/UM6845R.v $(C)/cpc/cpc_video.sv $(C)/cpc/kbd_520ex.sv $(C)/cpc/rtc146818.sv $(C)/cpc/magic_sound.sv $(C)/cpc/serial_mouse.sv $(C)/cpc/kempston_mouse.v $(C)/cpc/symbiface_mouse.v $(C)/cpc/multiplay_mouse.v $(C)/cpc/amx_mouse.v $(C)/cpc/tzxplayer.sv $(C)/cpc/u765.sv $(C)/YM2149.sv $(C)/lx/lx_sys.sv $(C)/lx/lx_ms2.sv $(C)/lx/lx_dma.sv $(C)/lx/lx_input.sv $(GPU_SRCS) $(C)/lx/lx_gpu.sv $(C)/dbg_uart.sv $(C)/aleste_lx_core.sv \
            sdram_model.sv
 
 all: run

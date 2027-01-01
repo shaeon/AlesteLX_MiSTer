@@ -114,6 +114,9 @@ module aleste_lx_core #(
     output logic [7:0]  sd_buff_din,
     input  logic        sd_buff_wr,
 
+    // Salida de depuracion (puerto E4h): serie 115200 8N1
+    output logic        dbg_txd,
+
     // Estado
     output logic        loader_busy,
     output logic        loader_overflow,
@@ -207,7 +210,24 @@ logic        lx_mode;                   // perifericos del Aleste LX (siempre)
 logic [1:0]  cpc_mode;
 logic        z80_halt;
 
+// Puerto E4h (DBG_PORT_DATA, hww): FIFO y UART
+logic       dbg_tx_stb, dbg_tx_ready;
+logic [7:0] dbg_tx_dat;
+logic [1:0] dbg_rst_sync = 2'b11;         // mem_reset, en clk_bus
+always_ff @(posedge clk_bus) dbg_rst_sync <= {dbg_rst_sync[0], mem_reset};
+dbg_uart dbg_uart (
+    .clk(clk_bus),
+    .reset(dbg_rst_sync[1]),
+    .stb_i(dbg_tx_stb),
+    .dat_i(dbg_tx_dat),
+    .ready_o(dbg_tx_ready),
+    .txd_o(dbg_txd)
+);
+
 z80_system z80_sys (
+    .dbg_tx_stb_o(dbg_tx_stb),
+    .dbg_tx_dat_o(dbg_tx_dat),
+    .dbg_tx_ready_i(dbg_tx_ready),
     .clk_i(clk_bus),
     .res_i(cpu_reset),
     .res_short_i(mem_reset),

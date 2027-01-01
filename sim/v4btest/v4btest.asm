@@ -8,6 +8,10 @@
 ; F1h, E8h y F8h, borra depth_error (OUT (F1h),A con el bit 3 a 1) y para en
 ; HALT. Resultados en C03F00 (esta ROM en la SDRAM):
 ;
+; Controlador de NMI (E5h, 1-1-2027): el nucleo corre en una copia de la pagina
+; 0 en el banco 42h, con HALT en su 0066h. La NMI tiene que cambiar sola al
+; banco 0 (C00000h); su rutina trae los resultados de la copia.
+;
 ;   3F00-01 RST_SRC        0102h (el RST esta en 0101h)
 ;   3F02    E8h en RST     01h (la entrada sumo 1)
 ;   3F03    F1h en RST     01h (supervisor, sin armar, prev_super 0, sin error)
@@ -22,16 +26,23 @@
 ;   3F0C    v4c            C4h: con el bit 5 de F0h a 0, el RST 20h del usuario
 ;                          fue a su propio 0020h
 ;   3F0D    E0h en NMI     02h: ese RST no toco RST_SRC
+;   3F0E    E5h en NMI     02h (depth_error)
+;   3F0F    E5h tras OUT   00h
+;   3F10    ECh en NMI     00h (era 42h)
+;   3F11-12 PC de la pila  el de uloop (o la instruccion siguiente), leido con
+;                          el mapa del supervisor
 ;
 ;   z88dk-z80asm -b -ov4btest.rom v4btest.asm
-;   cd sim && make ROM=$PWD/v4btest/v4btest.rom PLUSARGS="+ms=15 +peek=C03F00 +peekn=14"
-; Resultado: HALT a los 12 ms y 02 01 01 01 01 09 01 01 2F AA 00 00 C4 02 (todo como arriba).
+;   cd sim && make ROM=$PWD/v4btest/v4btest.rom PLUSARGS="+ms=80 +peek=C03F00 +peekn=20"
+; Resultado: HALT a los 39 ms y 02 01 01 01 01 09 01 01 2F AA 00 00 C4 02 02 00 00 0E 01 00
+; (todo como arriba; uloop = 010Eh).
 
 UBANK0   equ 40h
 UBANK1   equ 41h
 USTACK   equ 7E00h
 KSTACK   equ 3E00h
 USP      equ 3F20h
+KBANK    equ 42h                ; la pagina 0 del nucleo
 RES        equ 3F00h
 
         org 0
@@ -86,6 +97,18 @@ start:  ld sp, KSTACK
         out (0FEh), a
         ld a, 3
         out (0FFh), a
+        ld a, KBANK            ; el nucleo, a una copia de la pagina 0
+        out (0EDh), a
+        ld hl, 0
+        ld de, 4000h
+        ld bc, 4000h
+        ldir
+        ld hl, 0076h           ; HALT en su 0066h
+        ld (4066h), hl
+        ld a, KBANK
+        out (0ECh), a
+        ld a, 1
+        out (0EDh), a
         ; ---- al usuario
         ld a, 26h              ; nativo, trampas, RST 20h (v4c), puertos desbloqueados
         out (0F0h), a
@@ -121,7 +144,23 @@ rst_k:  ld (USP), sp
 
 ; ---- NMI (depth_error): supervisor, SP del usuario
 nmi_k:  ld (USP), sp
+        pop hl                 ; el PC (en la pila, con el mapa del supervisor)
         ld sp, KSTACK
+        push hl
+        ld a, KBANK            ; los resultados del RST 20h estan en la copia
+        out (0EDh), a
+        ld hl, RES + 4000h
+        ld de, RES
+        ld bc, 10h
+        ldir
+        ld a, 1
+        out (0EDh), a
+        pop hl
+        ld (RES + 11h), hl
+        in a, (0E5h)
+        ld (RES + 0Eh), a
+        in a, (0ECh)
+        ld (RES + 10h), a
         in a, (0F1h)
         ld (RES + 5), a
         in a, (0E8h)
@@ -139,6 +178,9 @@ nmi_k:  ld (USP), sp
         ld (RES + 0Ch), a
         in a, (0E0h)
         ld (RES + 0Dh), a
+        out (0E5h), a
+        in a, (0E5h)
+        ld (RES + 0Fh), a
         ld a, 0AAh
         ld (RES + 9), a
         halt

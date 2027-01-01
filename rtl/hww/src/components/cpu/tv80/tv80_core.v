@@ -27,7 +27,7 @@
 module tv80_core (/*AUTOARG*/
   // Outputs
   m1_n, iorq, no_read, write, rfsh_n, halt_n, busak_n, A, dout, mc,
-  ts, intcycle_n, IntE, stop,
+  ts, intcycle_n, nmicycle_n, IntE, stop,
   // Inputs
   reset_n, clk, cen, wait_n, int_n, nmi_n, busrq_n, dinst, di
   );
@@ -66,6 +66,7 @@ module tv80_core (/*AUTOARG*/
   output [6:0]  mc;     
   output [6:0]  ts;     
   output        intcycle_n;     
+  output        nmicycle_n;     // 0 while an NMI is being taken (dummy M1 and PC push)
   output        IntE;           
   output        stop;           
 
@@ -169,6 +170,7 @@ module tv80_core (/*AUTOARG*/
   wire [2:0]    tstates;
   reg           IntCycle;
   reg           NMICycle;
+  assign        nmicycle_n = ~ NMICycle;
   wire          Inc_PC;
   wire          Inc_WZ;
   wire [3:0]    IncDec_16;

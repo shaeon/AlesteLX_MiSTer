@@ -16,6 +16,24 @@
 module tb_lx;
 
     logic clk_system = 0, clk_bus = 0, clk_pixel = 0, pll_locked = 0;
+    // Salida de depuracion (puerto E4h): receptor 115200 8N1, a obj/uart.txt
+    logic dbg_txd;
+    int   uart_f, uart_n = 0, uart_bad = 0;
+    initial begin
+        logic [7:0] c;
+        uart_f = $fopen("uart.txt", "wb");
+        #1us;
+        forever begin
+            @(negedge dbg_txd);
+            #13.02us;                      // centro del primer bit de datos
+            for (int i = 0; i < 8; i++) begin c[i] = dbg_txd; #8.68us; end
+            if (!dbg_txd) uart_bad++;      // la parada tiene que ser 1
+            $fwrite(uart_f, "%c", c); $fflush(uart_f);
+            uart_n++;
+        end
+    end
+    final $display("== UART: %0d caracteres, %0d con mala parada", uart_n, uart_bad);
+
     logic clk_vid = 0;                     // video del modo CPC (80 MHz)
     always #6.25 clk_vid = ~clk_vid;
     always #4.6296 clk_system = ~clk_system;
@@ -208,7 +226,7 @@ module tb_lx;
         .sdram_dq_clk(clk_dq),
 `endif
         .clk_system, .clk_bus, .clk_pixel, .pll_locked, .clk_vid,
-        .user_reset(user_rst), .boot_mode(2'd0),
+        .user_reset(user_rst), .boot_mode(2'd0), .dbg_txd(dbg_txd),
         .key_strobe(k_strobe), .key_pressed(k_pressed), .key_extended(1'b0), .key_code(k_code),
         .fdc_fast(fdc_fast), .fdc_one_drive(1'b0),
         .mist_rtc(64'h40_01_26_11_02_21_05_30),   // lunes 2-11-2026 21:05:30 (BCD)

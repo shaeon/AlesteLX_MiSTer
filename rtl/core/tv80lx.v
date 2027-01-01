@@ -7,7 +7,7 @@
 
 module tv80lx (
   // Outputs
-  m1_n, mreq_n, iorq_n, rd_n, wr_n, rfsh_n, halt_n, busak_n, A, dout, 
+  m1_n, mreq_n, iorq_n, rd_n, wr_n, rfsh_n, halt_n, busak_n, A, dout, nmi_ack_n,
   // Inputs
   reset_n, clk, cen, wait_n, int_n, nmi_n, busrq_n, di
 );
@@ -31,6 +31,7 @@ module tv80lx (
   output        rfsh_n; 
   output        halt_n; 
   output        busak_n; 
+  output        nmi_ack_n;   // 0 mientras acepta una NMI (M1 vacio y PC a la pila)
   output [15:0] A;
   input [7:0]   di;
   output [7:0]  dout;
@@ -77,7 +78,8 @@ module tv80lx (
      .dout (dout),
      .mc (mcycle),
      .ts (tstate),
-     .intcycle_n (intcycle_n)
+     .intcycle_n (intcycle_n),
+     .nmicycle_n (nmi_ack_n)
   );  
 
   // Комбинационная логика с быстрой реакцией на wait_n (как в tv80n)

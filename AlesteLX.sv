@@ -30,7 +30,7 @@ module emu
 ///////// Puertos que no usa este core /////////
 
 assign USER_OUT = '1;
-assign {UART_RTS, UART_TXD, UART_DTR} = 0;
+assign {UART_RTS, UART_DTR} = 0;        // UART_TXD: salida de depuracion (puerto E4h)
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 assign {DDRAM_CLK, DDRAM_BURSTCNT, DDRAM_ADDR, DDRAM_DIN, DDRAM_BE, DDRAM_RD, DDRAM_WE} = '0;
 
@@ -290,6 +290,7 @@ aleste_lx_core core
 	.pll_locked(pll_locked),
 	.user_reset(RESET | status[0] | buttons[1]),
 	.boot_mode(2'd0),
+	.dbg_txd(UART_TXD),
 
 	.key_strobe(key_strobe),
 	.key_pressed(ps2_key[9]),

@@ -45,6 +45,10 @@ module z80_system (
     output logic [7:0]  tmr_adr_o,
     output logic [7:0]  tmr_dat_o,
     input  logic [7:0]  tmr_dat_i,
+    // Salida de depuracion (puerto E4h del modo nativo)
+    output logic        dbg_tx_stb_o,
+    output logic [7:0]  dbg_tx_dat_o,
+    input  logic        dbg_tx_ready_i,
 
     // System status
     input logic  [7:0]  system_status_i,
@@ -98,6 +102,8 @@ module z80_system (
     // =========================================================================
     // Debug Signals
     // =========================================================================
+    logic           z80_nmi_ack_n;              // 0: el Z80 esta aceptando una NMI
+    logic           mmu_nmi_req;                // NMI del controlador de la MMU (modo nativo)
     logic           dbg_cpu_reset, dbg_cpu_nmi, dbg_cpu_int, dbg_cpu_wait;
 
     // =========================================================================
@@ -172,7 +178,8 @@ module z80_system (
         .busak_n(z80_busak_n),
         .A(z80_a),
         .di(z80_di),
-        .dout(z80_do)
+        .dout(z80_do),
+        .nmi_ack_n(z80_nmi_ack_n)
     );
     assign debug_z80_bus_o = {
         z80_do[0],
@@ -194,11 +201,10 @@ module z80_system (
     logic mmu_int_hold;
     assign z80_int_n = ~(int_req_i & ~mmu_int_hold);
     assign int_ack_o = ~z80_m1_n & ~z80_iorq_n;                   // Только внешние
-    // Fuentes de NMI (v4b): la de fuera (MagicSound en el modo CPC), la del
-    // depurador y depth_error de la MMU (contador de bloqueo fuera de rango).
-    // Aqui se conectara el futuro controlador de NMI.
-    logic mmu_nmi_req;
-    wire  nmi_sources = nmi_req_i || dbg_cpu_nmi || mmu_nmi_req;
+    // Fuentes de NMI: la de fuera (MagicSound), la del depurador y depth_error
+    // de la MMU. En modo nativo las junta el controlador de NMI de la MMU
+    // (puerto E5h: causa y mascara); en modo CPC, la de fuera va directa.
+    wire  nmi_sources = (!native_mode && nmi_req_i) || dbg_cpu_nmi || mmu_nmi_req;
     assign z80_nmi_n = ~nmi_sources;
     assign z80_busrq_n = '1; // Отладчик может запросить шину
     assign z80_wait_n = ~(wbm_z80_wait || dbg_cpu_wait); // От отладчика или wishbone контроллера
@@ -390,6 +396,8 @@ module z80_system (
         .native_mode_o(native_mode),
         .int_hold_o(mmu_int_hold),
         .nmi_req_o(mmu_nmi_req),
+        .ext_nmi_i(nmi_req_i),
+        .nmi_ack_i(~z80_nmi_ack_n),
 
         .cpu_a(z80_a),
         .cpu_mreq_n(z80_mreq_n),
@@ -404,6 +412,9 @@ module z80_system (
         .tmr_cs_o(tmr_cs_o),
         .tmr_we_o(tmr_we_o),
         .tmr_dat_i(tmr_dat_i),
+        .dbg_tx_stb_o(dbg_tx_stb_o),
+        .dbg_tx_dat_o(dbg_tx_dat_o),
+        .dbg_tx_ready_i(dbg_tx_ready_i),
  
         .m_wb_cyc_o(native_mmu_cyc),
         .m_wb_stb_o(native_mmu_stb),

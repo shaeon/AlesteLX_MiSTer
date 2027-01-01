@@ -54,6 +54,10 @@
 //             el usuario no entra al supervisor: sigue en el 0020h de su propio
 //             mapa (CPC, MSX...), sin tocar RST_SRC ni los contadores. Las
 //             interrupciones y la NMI (0066h) siguen entrando.
+//
+// 1-1-2027 (hww): puertos E4h (salida de depuracion, a dbg_uart.sv) y E5h
+// (controlador de NMI, abajo). Con la NMI, el cambio de mapa, el +1 al contador
+// y prev_super se hacen una vez, cuando la CPU la acepta.
 // Interrupcion en modo usuario (traps on): tras el INTA, el M1 que lee el
 // vector (0038h) ya va con el mapa del supervisor; la pila del PC, con el del
 // usuario. OUT (F2h),A solo entra al supervisor si el M1 del OUT esta en GATE
@@ -86,7 +90,9 @@ module mmu_native (
     // -------------------------------------------------------------------------
     output logic        native_mode_o,
     output logic        int_hold_o,               // v4b: interrupciones tapadas (algun contador distinto de 0)
-    output logic        nmi_req_o,                // v4b: NMI por depth_error (pulso), junto a las demas fuentes
+    output logic        nmi_req_o,                // NMI a la CPU (pulso): depth_error o la de fuera (E5h)
+    input  logic        ext_nmi_i,                // NMI de fuera (MagicSound); cuenta el flanco, solo en modo nativo
+    input  logic        nmi_ack_i,                // la CPU esta aceptando una NMI (M1 vacio y PC a la pila)
 
     // -------------------------------------------------------------------------
     // Z80 Bus Interface
@@ -106,6 +112,10 @@ module mmu_native (
     output logic        tmr_cs_o,
     output logic        tmr_we_o,
     input  logic [7:0]  tmr_dat_i,
+    // Salida de depuracion (E4h, DBG_PORT_DATA; hww, 1-1-2027)
+    output logic        dbg_tx_stb_o,             // un ciclo por caracter escrito
+    output logic [7:0]  dbg_tx_dat_o,
+    input  logic        dbg_tx_ready_i,           // TX_READY: hay sitio en la FIFO
     
     // -------------------------------------------------------------------------
     // MASTER Wishbone Interface (Memory/Device Access ONLY)
@@ -156,6 +166,8 @@ module mmu_native (
     localparam INT_OFF_USR_ADDR = 8'hF8;
     localparam INT_ON_USR_ADDR  = 8'hF9;
     localparam RST_USER_HOOK    = 16'h0020;
+    localparam NMI_CTRL_ADDR    = 8'hE5;  // NMI: IN causa (1 de fuera, 2 depth_error), OUT la borra y quita la mascara
+    localparam DBG_DATA_ADDR    = 8'hE4;  // salida de depuracion: OUT caracter, IN bit 0 = TX_READY
 
 
     logic [4:0] cpu_address_reg;
@@ -312,7 +324,6 @@ module mmu_native (
     wire gate_ok = (reg_gate == 16'h0000) || (last_m1_addr == reg_gate);
     
     logic supervisor_exit_pending;
-    logic m1_q;                                   // v4a: M1 on the previous clke
     // v4b: contadores de bloqueo de interrupciones (sustituyen a int_hold)
     logic [7:0]  sup_depth, usr_depth;
     logic        depth_error;                     // F1h bit 3, fijo hasta que el supervisor lo borra
@@ -327,7 +338,8 @@ module mmu_native (
     wire entry_ev = clke && ~supervisor_mode_reg && (trap_condition || (is_syscall_trigger && gate_ok));
     logic [7:0] op_last;                          // codigo de operacion de este M1
     logic       m1_prev;                          // M1 en el ciclo anterior (sin clke)
-    wire op_ack   = m1_detected && m_wb_ack_i;    // lectura de un codigo de operacion
+    // (el M1 vacio de una NMI no cuenta: la CPU no ejecuta ese codigo)
+    wire op_ack   = m1_detected && m_wb_ack_i && !nmi_ack_i;    // lectura de un codigo de operacion
     wire exit_ev  = supervisor_mode_reg && supervisor_exit_pending && op_ack &&
                     ((m_wb_dat_i == 8'hC9 && !ed_prev && !cb_prev) || (ed_prev && m_wb_dat_i == 8'h45));
     wire legacy_ev = clke && supervisor_exit_pending && m1_detected && !reg_ctrl_native_mode;
@@ -337,13 +349,26 @@ module mmu_native (
     wire wr_f9 = cpu_write_stb && cpu_address_reg == INT_ON_USR_ADDR[4:0];
     wire wr_f1 = cpu_write_stb && cpu_address_reg == EXIT_STATUS_ADDR[4:0];
 
+    // Controlador de NMI (puerto E5h; hww, 1-1-2027). En Aleste LX la NMI es
+    // siempre fatal. La CPU la acepta (nmi_ack_i) antes de guardar el PC, y en
+    // ese momento la MMU pasa al supervisor con la pagina 0 en C00000h (slot 3,
+    // banco 0): el PC va ya a la pila con el mapa del supervisor. La causa
+    // queda guardada y tapa las demas NMI hasta un OUT (E5h),A.
+    logic [1:0]  nmi_cause;                       // 0 nada, 1 de fuera, 2 depth_error
+    logic        nmi_pend_mmu, nmi_pend_ext;
+    logic        nmi_armed;                       // pedida a la CPU y aun sin aceptar
+    logic        nmi_ack_q, ext_nmi_q;
+    wire nmi_take  = nmi_ack_i && !nmi_ack_q && reg_ctrl_native_mode;
+    wire nmi_entry = nmi_take && !supervisor_mode_reg;
+    wire wr_e5 = cpu_write_stb && cpu_address_reg == NMI_CTRL_ADDR[4:0];
+
     // La salida resta 1 un ciclo despues (exit_dec): asi el codigo de operacion
     // que llega del bus no pasa por la suma (tiempos); el siguiente M1 o la
     // siguiente escritura de un puerto quedan muy lejos.
     logic exit_dec;
 
     // Siguiente valor de un contador: +inc -dec, sin pasar de 0..255 (y error)
-    wire signed [9:0] sup_next = $signed({2'b00, sup_depth}) + $signed({9'd0, entry_ev}) + $signed({9'd0, wr_e8})
+    wire signed [9:0] sup_next = $signed({2'b00, sup_depth}) + $signed({9'd0, entry_ev | nmi_entry}) + $signed({9'd0, wr_e8})
                                  - $signed({9'd0, exit_dec}) - $signed({9'd0, wr_e9});
     wire signed [9:0] usr_next = $signed({2'b00, usr_depth}) + $signed({9'd0, wr_f8}) - $signed({9'd0, wr_f9});
     wire sup_err = sup_next < 0 || sup_next > 255;
@@ -356,7 +381,6 @@ module mmu_native (
             int_ack_pending <= 1'b0;
             last_m1_addr <= 16'h0000;
             prev_super <= 1'b0;
-            m1_q <= 1'b0;
             sup_depth <= 8'd0;
             usr_depth <= 8'd0;
             depth_error <= 1'b0;
@@ -368,17 +392,21 @@ module mmu_native (
             m1_prev <= 1'b0;
             exit_dec <= 1'b0;
             nmi_cnt <= 6'd0;
+            nmi_cause <= 2'd0;
+            nmi_pend_mmu <= 1'b0;
+            nmi_pend_ext <= 1'b0;
+            nmi_armed <= 1'b0;
+            nmi_ack_q <= 1'b0;
+            ext_nmi_q <= 1'b0;
         end else begin
             
             if (clke) begin
                 if (m1_detected) last_m1_addr <= cpu_a;
-                m1_q <= m1_detected;
                 if (~supervisor_mode_reg && reg_ctrl_trap_enabled && inta)
                     int_ack_pending <= 1'b1;
-                // v4a: an interrupt or an NMI taken already in supervisor mode
-                // (only on the first cycle of the M1 at 0066h: the same M1 that
-                // entered from the user would otherwise set it on its next cycles)
-                if (supervisor_mode_reg && (inta || (m1_detected && !m1_q && cpu_a == 16'h0066)))
+                // v4a: an interrupt taken already in supervisor mode (the NMI
+                // sets prev_super once, when the CPU accepts it: nmi_take)
+                if (supervisor_mode_reg && inta)
                     prev_super <= 1'b1;
                 if (nmi_cnt != 6'd0) nmi_cnt <= nmi_cnt - 6'd1;
             end
@@ -443,10 +471,38 @@ module mmu_native (
             end
             if ((sup_err || usr_err) && !legacy_ev) begin
                 depth_error <= 1'b1;
-                nmi_cnt     <= 6'd63;                     // pide una NMI
+                nmi_pend_mmu <= 1'b1;                     // pide una NMI
             end
             else if (wr_f1 && cpu_write_data_reg[3] && supervisor_mode_reg)
                 depth_error <= 1'b0;
+
+            // NMI: una cada vez; con la causa sin borrar, las demas esperan
+            nmi_ack_q <= nmi_ack_i;
+            ext_nmi_q <= ext_nmi_i;
+            if (ext_nmi_i && !ext_nmi_q) nmi_pend_ext <= 1'b1;
+            if ((nmi_pend_mmu || nmi_pend_ext) && nmi_cause == 2'd0 && !nmi_armed) begin
+                nmi_armed <= 1'b1;
+                nmi_cnt   <= 6'd63;
+            end
+            if (wr_e5) nmi_cause <= 2'd0;
+            if (nmi_take) begin
+                prev_super              <= supervisor_mode_reg;
+                supervisor_mode_reg     <= 1'b1;
+                supervisor_exit_pending <= 1'b0;
+                int_ack_pending         <= 1'b0;
+                {ed_prev, cb_prev, ix_prev} <= 3'b000;
+                op_last                 <= 8'h00;
+                nmi_cause               <= nmi_pend_mmu ? 2'd2 : 2'd1;
+                nmi_pend_mmu            <= 1'b0;
+                nmi_pend_ext            <= 1'b0;
+                nmi_armed               <= 1'b0;
+            end
+            if (!reg_ctrl_native_mode) begin              // modo CPC: la NMI de fuera va directa
+                nmi_cause    <= 2'd0;
+                nmi_pend_mmu <= 1'b0;
+                nmi_pend_ext <= 1'b0;
+                nmi_armed    <= 1'b0;
+            end
         end
     end
 
@@ -518,6 +574,11 @@ module mmu_native (
                     5'b111??:               user_bank[cpu_address_reg[1:0]]  <= cpu_write_data_reg;  // FCh-FFh
                 endcase
             end
+            // NMI aceptada: la pagina 0 del supervisor, a C00000h
+            if (nmi_take) begin
+                reg_super_slot[1:0] <= 2'b11;
+                super_bank[0]       <= 8'h00;
+            end
         end 
     end
 
@@ -550,6 +611,8 @@ module mmu_native (
             MMIO_SUPER_ADDR[4:0]:    cpu_read_data_reg_mux = {1'b0, reg_mmio_super};
             MMIO_USER_ADDR[4:0]:     cpu_read_data_reg_mux = {1'b0, reg_mmio_user};
             RST_SRC_LO_ADDR[4:0]:    cpu_read_data_reg_mux = rst_src[7:0];
+            NMI_CTRL_ADDR[4:0]:      cpu_read_data_reg_mux = {6'b00_0000, nmi_cause};
+            DBG_DATA_ADDR[4:0]:      cpu_read_data_reg_mux = {7'b000_0000, dbg_tx_ready_i};
             RST_SRC_HI_ADDR[4:0]:    cpu_read_data_reg_mux = rst_src[15:8];
             INT_OFF_SUP_ADDR[4:0]:   cpu_read_data_reg_mux = sup_depth;
             INT_OFF_USR_ADDR[4:0]:   cpu_read_data_reg_mux = usr_depth;
@@ -633,6 +696,9 @@ module mmu_native (
     // 10. Other Outputs
     // =========================================================================
     assign native_mode_o    =  reg_ctrl_native_mode;
+    // E4h: con los puertos bloqueados la escritura del usuario no llega aqui
+    assign dbg_tx_stb_o     = cpu_write_stb && (cpu_address_reg == DBG_DATA_ADDR[4:0]);
+    assign dbg_tx_dat_o     = cpu_write_data_reg;
     assign cpu_clock_conf   = reg_clock[3:0];
 
     // =========================================================================

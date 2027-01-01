@@ -290,7 +290,8 @@ y F8h-FFh sean dos bloques simétricos, y cada modo tiene su página MMIO.
   bloqueo de interrupciones (el núcleo lo quita escribiendo 0); escribir el
   bit 1 (nativo) a 0 sigue saliendo del supervisor en el M1 siguiente (el paso
   al 520EX).
-- E0h-E1h y E4h-E6h quedan libres (leen FFh). La v4b (contadores
+- E0h-E1h y E4h-E6h quedan libres (leen FFh; E4h y E5h tienen ahora uso,
+  abajo). La v4b (contadores
   INT_OFF/INT_ON en E8h-E9h/F8h-F9h, trampa de `RST 20h`, `RETN` como salida)
   viene después (abajo).
 - Pruebas: `sim/unit/mmu_native` (114 comprobaciones, 30 de `test_mmu_v4a`) y
@@ -352,6 +353,39 @@ BIOS a la vez). MMU_VERSION sigue siendo 04h.
   en la v4b el bit 5 no hace nada.
 - Pruebas: `sim/unit/mmu_native` (168 comprobaciones, 11 de `test_mmu_v4c`),
   `sim/v4btest` (C03F0C-0D) y ENVSYS en alestelx (paso 23).
+
+**Salida de depuración, puerto E4h** (`DBG_PORT_DATA`; especificación de hww,
+1-1-2027). Solo en modo nativo.
+
+- `OUT (E4h),A` manda un carácter. El supervisor siempre puede; el usuario,
+  solo con los puertos desbloqueados (bit 4 de F0h a 0): si no, se ignora.
+- `IN A,(E4h)`: bit 0 = TX_READY (hay sitio en la FIFO), los demás a 0. Se
+  puede leer siempre y no tiene efectos.
+- `rtl/core/dbg_uart.sv`: FIFO de 4 KB y serie a 115200 8N1 por `UART_TXD`, la
+  UART que va al Linux de la MiSTer (`/dev/ttyS1`). Con la FIFO llena el
+  carácter se pierde: hay que mirar TX_READY. No se borra al reiniciar la CPU.
+- Para verlo en la MiSTer, por SSH:
+  `stty -F /dev/ttyS1 115200 raw -echo; cat /dev/ttyS1`
+- Pruebas: `sim/unit/mmu_native` (`test_dbg_port`) y `sim/uarttest`. `tb_lx`
+  recibe la línea serie y la guarda en `sim/obj/uart.txt`.
+
+**Controlador de NMI, puerto E5h** (`NMI_PORT_CTRL`; acordado con hww,
+1-1-2027). Solo en modo nativo; en modo CPC la NMI de la Magic Sound va directa
+a la CPU, como antes. En Aleste LX la NMI es siempre fatal: su rutina enseña la
+ficha de error y para.
+
+- `IN A,(E5h)`: causa de la última NMI: 1 de fuera (Magic Sound o depurador), 2
+  depth_error, 0 ninguna. `OUT (E5h),A`: la borra y permite otra NMI. Mientras
+  haya causa, las demás NMI esperan.
+- Cuando la CPU acepta la NMI (salida `nmi_ack_n` de `tv80lx`, antes de guardar
+  el PC), la MMU pasa al supervisor y pone su página 0 en C00000h (slot 3, banco
+  0; EBh y ECh cambian). El PC va a la pila ya con el mapa del supervisor. El
+  banco y el slot de antes se pierden: no se vuelve.
+- Si venía del usuario, suma 1 al contador del supervisor. prev_super se guarda
+  una sola vez, en ese momento. La salida que estuviera armada se desarma.
+- Pruebas: `sim/unit/mmu_native` (`test_nmi_ctrl`) y `sim/v4btest`
+  (C03F0E-12). Con la BIOS de hww (79d70a9), `NMITEST --N` en la simulación del
+  core completo saca la ficha de error entera por la línea serie (causa 02).
 
 **Prototipo** (`dos/test/sys/systest.asm`, `SYSTEST.COM` en
 `sd/LXDOS.DSK`):
